@@ -71,6 +71,7 @@ pub(super) use nautilus_live::{
     execution::failure::CommandFailure,
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
+use nautilus_model::identifiers::PositionId;
 pub(super) use nautilus_model::{
     accounts::AccountAny,
     enums::{
@@ -112,7 +113,7 @@ pub(super) use super::{
 };
 use super::{
     incarnations::OrderIncarnationGroup,
-    parse::{FillEvidence, parse_order_data_to_report},
+    parse::{CachedPositionFills, FillEvidence, parse_order_data_to_report},
 };
 use crate::common::spreads::parse_spread_instrument_id_to_legs;
 pub(super) use crate::{
@@ -2432,9 +2433,11 @@ impl InteractiveBrokersExecutionClient {
         );
 
         parse::fill_missing_avg_px(&mut order_reports, &fill_evidence.reports);
+        let cached_positions = self.cached_position_fills(&position_reports, &fill_evidence);
         parse::fill_position_avg_px_from_fills(
             &mut position_reports,
             &fill_evidence,
+            &cached_positions,
             &self.instrument_provider,
         );
         let fill_reports = fill_evidence.reports;
@@ -2443,6 +2446,156 @@ impl InteractiveBrokersExecutionClient {
         mass_status.add_position_reports(position_reports);
 
         Ok(mass_status)
+    }
+
+    // Returns the fills of each reported instrument's cached open position since it opened, with
+    // the trade IDs of its fills and of the window executions an earlier cycle of it applied. IB
+    // reports the sum of every position holding a contract, so an instrument has none when another
+    // position holds it, or when a window execution whose order the cache knows was not applied to
+    // this position, whether another position applied it or the node never did. It has none
+    // either when the position needs its replay state, as a restated or voided fill or a
+    // settlement leaves it, or holds a fill without a commission.
+    fn cached_position_fills(
+        &self,
+        position_reports: &[PositionStatusReport],
+        window: &FillEvidence,
+    ) -> AHashMap<InstrumentId, CachedPositionFills> {
+        let cache = self.core.cache();
+
+        position_reports
+            .iter()
+            .filter(|report| !report.signed_decimal_qty.is_zero())
+            .filter_map(|report| {
+                let positions = cache.positions_open(
+                    None,
+                    Some(&report.instrument_id),
+                    None,
+                    Some(&report.account_id),
+                    None,
+                );
+                let [position] = positions.as_slice() else {
+                    return None;
+                };
+
+                if position.requires_replay_state() {
+                    return None;
+                }
+
+                let mut trade_ids = position.trade_ids.clone();
+                let known_window_fills: Vec<(ClientOrderId, TradeId)> = window
+                    .reports
+                    .iter()
+                    .chain(&window.combo_leg_reports)
+                    .filter(|fill| {
+                        fill.account_id == report.account_id
+                            && fill.instrument_id == report.instrument_id
+                            && !trade_ids.contains(&fill.trade_id)
+                    })
+                    .filter_map(|fill| {
+                        cache
+                            .client_order_id(&fill.venue_order_id)
+                            .map(|client_order_id| (*client_order_id, fill.trade_id))
+                    })
+                    .collect();
+
+                // A NETTING position keeps its ID across cycles, so a window execution its order
+                // applied to this position belongs to an earlier cycle.
+                for (client_order_id, trade_id) in known_window_fills {
+                    if !Self::applied_to_position(&cache, &client_order_id, trade_id, position.id) {
+                        return None;
+                    }
+
+                    trade_ids.insert(trade_id);
+                }
+
+                let mut start_qty = Decimal::ZERO;
+                let fills = position
+                    .events
+                    .iter()
+                    .enumerate()
+                    .map(|(index, fill)| {
+                        let commission = fill.commission?;
+                        let mut last_qty = fill.last_qty;
+
+                        // The engine opens a position by a flip with the opening part of the
+                        // flipping fill, so the replay starts from the lot it closed, with the
+                        // whole fill.
+                        if index == 0
+                            && let Some(whole_qty) = Self::flipping_fill_qty(&cache, fill)
+                        {
+                            let closed = whole_qty.as_decimal() - fill.last_qty.as_decimal();
+                            start_qty = match fill.order_side {
+                                OrderSide::Buy => -closed,
+                                OrderSide::Sell => closed,
+                            };
+                            last_qty = whole_qty;
+                        }
+
+                        Some(FillReport::new(
+                            fill.account_id,
+                            fill.instrument_id,
+                            fill.venue_order_id,
+                            fill.trade_id,
+                            fill.order_side,
+                            last_qty,
+                            fill.last_px,
+                            commission,
+                            fill.liquidity_side,
+                            Some(fill.client_order_id),
+                            None,
+                            fill.ts_event,
+                            fill.ts_init,
+                            None,
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+
+                Some((
+                    report.instrument_id,
+                    CachedPositionFills {
+                        start_qty,
+                        fills,
+                        trade_ids,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    // Returns whether the cached order applied its fill with `trade_id` to `position_id`
+    fn applied_to_position(
+        cache: &Cache,
+        client_order_id: &ClientOrderId,
+        trade_id: TradeId,
+        position_id: PositionId,
+    ) -> bool {
+        cache.order(client_order_id).is_some_and(|order| {
+            order.events().into_iter().any(|event| {
+                matches!(
+                    event,
+                    OrderEventAny::Filled(fill)
+                        if fill.trade_id == trade_id && fill.position_id == Some(position_id)
+                )
+            })
+        })
+    }
+
+    // Returns the quantity of the fill its order holds whole when the engine split it at a
+    // position flip, which leaves the position only its opening part.
+    fn flipping_fill_qty(cache: &Cache, fill: &OrderFilled) -> Option<Quantity> {
+        let cause = fill.causation_id?;
+        let order = cache.order(&fill.client_order_id)?;
+
+        order.events().into_iter().find_map(|event| match event {
+            OrderEventAny::Filled(whole)
+                if whole.event_id == cause
+                    && whole.trade_id == fill.trade_id
+                    && whole.last_qty > fill.last_qty =>
+            {
+                Some(whole.last_qty)
+            }
+            _ => None,
+        })
     }
 
     fn deferred_order_instruments(
