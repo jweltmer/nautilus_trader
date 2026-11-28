@@ -154,6 +154,17 @@ pub(crate) struct FillEvidence {
     pub(crate) missing_instruments: AHashSet<InstrumentId>,
     /// Executions within the request's filters that arrived without a commission report.
     pub(crate) missing_commissions: Vec<MissingCommission>,
+    /// The cached open position of each instrument, whose fills reach back to where it opened
+    /// from flat.
+    pub(crate) cached_positions: AHashMap<InstrumentId, CachedPositionFills>,
+}
+
+/// The fills of an instrument's cached open position since it opened from flat, and the trade
+/// IDs of every fill the position has applied.
+#[derive(Debug, Default)]
+pub(crate) struct CachedPositionFills {
+    pub(crate) fills: Vec<FillReport>,
+    pub(crate) trade_ids: AHashSet<TradeId>,
 }
 
 /// An execution IB sent without its commission report, so its fill could not be reported.
@@ -207,6 +218,12 @@ impl FillEvidence {
 /// have no known execution order: when they include opposite sides or flip the position, the
 /// entry price is unknown until a later fill opens from flat or flips.
 ///
+/// IB returns executions for the current session only, so a position opened in an earlier
+/// session has no flat crossing in the window, and executions sharing a second have no known
+/// order. When the window leaves the entry price unknown and one cached position holds the
+/// instrument, the replay runs again from flat over that position's fills, in the order it
+/// applied them, and the window executions it never applied.
+///
 /// The replay infers the pre-window quantity, so a missing execution would be read as part of
 /// it. The entry price therefore replaces IB's average cost only when every execution of the
 /// instrument was parsed and the entry price plus the opening commissions per unit reproduces
@@ -257,7 +274,16 @@ pub(crate) fn fill_position_avg_px_from_fills(
         let window_qty: Decimal = fills.iter().map(|fill| signed_fill_qty(fill)).sum();
         let pre_window_qty = report.signed_decimal_qty - window_qty;
 
-        let Some(lot) = entry_after_window(pre_window_qty, &fills) else {
+        let lot = entry_after_window(pre_window_qty, &fills).or_else(|| {
+            let cached = evidence.cached_positions.get(&instrument_id)?;
+            entry_with_cached_fills(
+                report.signed_decimal_qty,
+                &fills,
+                cached,
+                instrument.quote_currency(),
+            )
+        });
+        let Some(lot) = lot else {
             continue;
         };
 
@@ -287,6 +313,43 @@ pub(crate) fn fill_position_avg_px_from_fills(
             );
         }
     }
+}
+
+// Replays the cached position's fills, in the order it applied them, followed by the window
+// fills it never applied. The cached fills start from flat, so they and those window fills must
+// sum to the reported quantity.
+fn entry_with_cached_fills(
+    position_qty: Decimal,
+    window_fills: &[&FillReport],
+    cached: &CachedPositionFills,
+    quote_currency: Currency,
+) -> Option<EntryLot> {
+    if cached
+        .fills
+        .iter()
+        .any(|fill| fill.commission.currency != quote_currency)
+    {
+        return None;
+    }
+
+    let fills: Vec<&FillReport> = cached
+        .fills
+        .iter()
+        .chain(
+            window_fills
+                .iter()
+                .copied()
+                .filter(|fill| !cached.trade_ids.contains(&fill.trade_id)),
+        )
+        .collect();
+
+    let fills_qty: Decimal = fills.iter().map(|fill| signed_fill_qty(fill)).sum();
+
+    if fills_qty != position_qty {
+        return None;
+    }
+
+    entry_after_window(Decimal::ZERO, &fills)
 }
 
 fn signed_fill_qty(fill: &FillReport) -> Decimal {
@@ -1196,6 +1259,94 @@ mod tests {
         assert_eq!(avg_px_open, Some(Decimal::from_str(expected).unwrap()));
     }
 
+    #[rstest]
+    // The cached fills reach back to where the position opened from flat, in the order they were
+    // applied, and the window adds the executions they never applied
+    #[case::opened_before_window(
+        vec![(OrderSide::Buy, "7", "229.67", "T-1", 1)],
+        vec![],
+        vec![],
+        "229.81",
+        "229.67"
+    )]
+    #[case::added_in_window(
+        vec![(OrderSide::Buy, "5", "229.00", "T-1", 1)],
+        vec![],
+        vec![(OrderSide::Buy, "2", "232.50", "T-2", 10)],
+        "230.29",
+        "230.00"
+    )]
+    #[case::window_execution_applied(
+        vec![(OrderSide::Buy, "5", "229.00", "T-1", 1), (OrderSide::Buy, "2", "232.50", "T-2", 10)],
+        vec![],
+        vec![(OrderSide::Buy, "2", "232.50", "T-2", 10)],
+        "230.29",
+        "230.00"
+    )]
+    // IB's executions share a second, and the cache applied the close of the earlier lot first
+    #[case::reopened_in_closing_second(
+        vec![(OrderSide::Buy, "7", "229.67", "T-2", 10)],
+        vec!["T-1"],
+        vec![(OrderSide::Sell, "7", "228.00", "T-1", 10), (OrderSide::Buy, "7", "229.67", "T-2", 10)],
+        "229.81",
+        "229.67"
+    )]
+    #[case::average_cost_disagrees(
+        vec![(OrderSide::Buy, "7", "229.00", "T-1", 1)],
+        vec![],
+        vec![],
+        "229.81",
+        "229.81"
+    )]
+    // The cached fills sum to 10 against IB's 7, so they cannot be the lot IB holds, though the
+    // last of them alone reproduces its average cost
+    #[case::cached_quantity_disagrees(
+        vec![(OrderSide::Buy, "3", "229.00", "T-1", 1), (OrderSide::Buy, "7", "229.67", "T-2", 2)],
+        vec![],
+        vec![],
+        "229.81",
+        "229.81"
+    )]
+    #[case::window_entry_takes_precedence(
+        vec![(OrderSide::Buy, "7", "200.00", "T-1", 1)],
+        vec![],
+        vec![(OrderSide::Sell, "7", "228.00", "T-2", 10), (OrderSide::Buy, "7", "229.67", "T-3", 20)],
+        "229.81",
+        "229.67"
+    )]
+    fn test_fill_position_avg_px_from_fills_extends_window_with_cached_fills(
+        #[case] cached_fills: Vec<(OrderSide, &str, &str, &str, u64)>,
+        #[case] earlier_trade_ids: Vec<&str>,
+        #[case] window_fills: Vec<(OrderSide, &str, &str, &str, u64)>,
+        #[case] venue_avg_px: &str,
+        #[case] expected: &str,
+    ) {
+        let fill = |(side, qty, px, trade_id, ts_event): (OrderSide, &str, &str, &str, u64)| {
+            create_test_entry_fill(side, qty, px, trade_id, ts_event)
+        };
+        let fills: Vec<FillReport> = cached_fills.into_iter().map(fill).collect();
+        let trade_ids = fills
+            .iter()
+            .map(|fill| fill.trade_id)
+            .chain(earlier_trade_ids.into_iter().map(TradeId::new))
+            .collect();
+        let evidence = FillEvidence {
+            reports: window_fills.into_iter().map(fill).collect(),
+            cached_positions: AHashMap::from([(
+                equity_aapl().id,
+                CachedPositionFills { fills, trade_ids },
+            )]),
+            ..Default::default()
+        };
+
+        let avg_px_open = rebuild_avg_px_open(
+            create_test_entry_position_report(PositionSide::Long, "7", venue_avg_px),
+            &evidence,
+        );
+
+        assert_eq!(avg_px_open, Some(Decimal::from_str(expected).unwrap()));
+    }
+
     // A ZC-like contract: IB prices it in cents (magnifier 100) and its multiplier is 5000
     #[rstest]
     fn test_fill_position_avg_px_from_fills_for_magnified_contract() {
@@ -1449,6 +1600,7 @@ mod tests {
             missing_all,
             missing_instruments: missing_instruments.into_iter().collect(),
             missing_commissions: Vec::new(),
+            cached_positions: AHashMap::new(),
         };
 
         let avg_px_open = rebuild_avg_px_open(

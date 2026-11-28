@@ -543,6 +543,15 @@ average price of the fills after the last crossing, so a position held across a 
 Fills that share a timestamp have no known execution order. If such a group mixes sides or flips, the entry
 price stays unknown until a later fill opens from flat or flips.
 
+IB returns executions for the current session only, so a position opened in an earlier session has no
+crossing in the window. When the window leaves the entry price unknown and one cached position holds the
+instrument, the adapter replays that position's fills from flat, in the order it applied them, followed by the
+window executions it never applied. A lot the position opened with a flip carries no commission, as in the
+window replay. The check below applies to this replay too. IB reports the sum of every position holding a
+contract, so the cache is not used when another position holds the instrument or applied one of the window's
+executions. Nor is it used when the position restated a fill, holds a fill without a commission, or holds
+fills that, with the window's, do not sum to the reported quantity.
+
 The replay infers the quantity held before the window, so a missing execution would change the result. The
 report carries the replayed entry price only when both conditions hold:
 

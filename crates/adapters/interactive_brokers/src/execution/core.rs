@@ -71,6 +71,7 @@ pub(super) use nautilus_live::{
     execution::failure::CommandFailure,
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
+use nautilus_model::position::PositionReplayEvent;
 pub(super) use nautilus_model::{
     accounts::AccountAny,
     enums::{
@@ -112,7 +113,7 @@ pub(super) use super::{
 };
 use super::{
     incarnations::OrderIncarnationGroup,
-    parse::{FillEvidence, parse_order_data_to_report},
+    parse::{CachedPositionFills, FillEvidence, parse_order_data_to_report},
 };
 use crate::common::spreads::parse_spread_instrument_id_to_legs;
 pub(super) use crate::{
@@ -2406,6 +2407,8 @@ impl InteractiveBrokersExecutionClient {
         );
 
         parse::fill_missing_avg_px(&mut order_reports, &fill_evidence.reports);
+        fill_evidence.cached_positions =
+            self.cached_position_fills(&position_reports, &fill_evidence);
         parse::fill_position_avg_px_from_fills(
             &mut position_reports,
             &fill_evidence,
@@ -2417,6 +2420,122 @@ impl InteractiveBrokersExecutionClient {
         mass_status.add_position_reports(position_reports);
 
         Ok(mass_status)
+    }
+
+    // Returns the fills of each reported instrument's cached open position since it opened from
+    // flat, with the trade IDs of every fill it applied. IB reports the sum of every position
+    // holding a contract, so an instrument has none when another position holds it or applied a
+    // window execution, which is one whose order the cache knows. It has none either when its
+    // position restated a fill or holds one without a commission.
+    fn cached_position_fills(
+        &self,
+        position_reports: &[PositionStatusReport],
+        window: &FillEvidence,
+    ) -> AHashMap<InstrumentId, CachedPositionFills> {
+        let cache = self.core.cache();
+
+        position_reports
+            .iter()
+            .filter(|report| !report.signed_decimal_qty.is_zero())
+            .filter_map(|report| {
+                let positions = cache.positions_open(
+                    None,
+                    Some(&report.instrument_id),
+                    None,
+                    Some(&report.account_id),
+                    None,
+                );
+                let [position] = positions.as_slice() else {
+                    return None;
+                };
+                let event_ids: AHashSet<UUID4> =
+                    position.events.iter().map(|fill| fill.event_id).collect();
+                let mut trade_ids = position.trade_ids.clone();
+
+                for event in &position.replay_events {
+                    if let PositionReplayEvent::Filled(fill) = event {
+                        // A restatement leaves the fill's original price in the position's events
+                        if position.trade_ids.contains(&fill.trade_id)
+                            && !event_ids.contains(&fill.event_id)
+                        {
+                            return None;
+                        }
+
+                        trade_ids.insert(fill.trade_id);
+                    }
+                }
+
+                let applied_elsewhere = window
+                    .reports
+                    .iter()
+                    .chain(&window.combo_leg_reports)
+                    .filter(|fill| {
+                        fill.account_id == report.account_id
+                            && fill.instrument_id == report.instrument_id
+                            && !trade_ids.contains(&fill.trade_id)
+                    })
+                    .any(|fill| cache.client_order_id(&fill.venue_order_id).is_some());
+
+                if applied_elsewhere {
+                    return None;
+                }
+
+                let fills = position
+                    .events
+                    .iter()
+                    .map(|fill| {
+                        let mut commission = fill.commission?;
+
+                        // IB leaves the commission of a flipping fill out of the lot it opens
+                        if Self::opens_by_flip(&cache, fill) {
+                            commission = Money::zero(commission.currency);
+                        }
+
+                        Some(FillReport::new(
+                            fill.account_id,
+                            fill.instrument_id,
+                            fill.venue_order_id,
+                            fill.trade_id,
+                            fill.order_side,
+                            fill.last_qty,
+                            fill.last_px,
+                            commission,
+                            fill.liquidity_side,
+                            Some(fill.client_order_id),
+                            None,
+                            fill.ts_event,
+                            fill.ts_init,
+                            None,
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+
+                Some((
+                    report.instrument_id,
+                    CachedPositionFills { fills, trade_ids },
+                ))
+            })
+            .collect()
+    }
+
+    // Returns whether the engine split the fill at a position flip, which leaves the position the
+    // opening part of a fill its order holds whole
+    fn opens_by_flip(cache: &Cache, fill: &OrderFilled) -> bool {
+        let Some(cause) = fill.causation_id else {
+            return false;
+        };
+
+        cache.order(&fill.client_order_id).is_some_and(|order| {
+            order.events().into_iter().any(|event| {
+                matches!(
+                    event,
+                    OrderEventAny::Filled(whole)
+                        if whole.event_id == cause
+                            && whole.trade_id == fill.trade_id
+                            && whole.last_qty > fill.last_qty
+                )
+            })
+        })
     }
 
     fn deferred_order_instruments(

@@ -43,14 +43,15 @@ use nautilus_model::{
     },
     events::{AccountState, OrderDeniedReason, OrderInitialized},
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
-        Venue, VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
+        TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
         CurrencyPair, FuturesContract, InstrumentAny, OptionSpread,
         stubs::{equity_aapl, equity_aapl_itch},
     },
     orders::{OrderList, builder::OrderTestBuilder},
+    position::Position,
     reports::PositionStatusReport,
     types::{Currency, Money, Price, Quantity},
 };
@@ -84,9 +85,18 @@ fn create_test_execution_client() -> (
     tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     Rc<RefCell<Cache>>,
 ) {
+    create_test_execution_client_with_cache(Rc::new(RefCell::new(Cache::default())))
+}
+
+fn create_test_execution_client_with_cache(
+    cache: Rc<RefCell<Cache>>,
+) -> (
+    InteractiveBrokersExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
     let trader_id = TraderId::from("TESTER-001");
     let account_id = AccountId::from("IB-001");
-    let cache = Rc::new(RefCell::new(Cache::default()));
 
     let core = ExecutionClientCore::new(
         trader_id,
@@ -7188,6 +7198,375 @@ fn test_startup_proceeds_on_flat_account_with_execution_missing_commission() {
         cache
             .positions_open(None, Some(&mes.id()), None, None, None)
             .is_empty()
+    );
+}
+
+// As `generate_position_status_reports` builds it: IB's average cost without the multiplier,
+// rounded to the price precision
+fn create_test_ib_position_report(
+    client: &InteractiveBrokersExecutionClient,
+    instrument: &InstrumentAny,
+    side: PositionSide,
+    quantity: u64,
+    average_cost: f64,
+) -> PositionStatusReport {
+    PositionStatusReport::new(
+        client.core.account_id,
+        instrument.id(),
+        side,
+        Quantity::from(quantity),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+        None,
+        IbReportContext::position_avg_px_open(instrument, average_cost),
+    )
+    .with_avg_px_open_precision(instrument.price_precision())
+}
+
+// Reconciles the session that opened a position, then restarts from the orders and positions it
+// persisted in a later session, when IB returns no executions, and returns the restart's position
+// report and its unresolved positions
+fn restart_in_later_session(
+    instrument: &InstrumentAny,
+    contract_id: i32,
+    executions: Vec<Executions>,
+    order_reports: Vec<OrderStatusReport>,
+    (side, quantity, average_cost): (PositionSide, u64, f64),
+) -> (PositionStatusReport, Vec<String>) {
+    let (client, _, cache) = create_test_execution_client();
+    client
+        .instrument_provider
+        .insert_test_instrument(instrument.clone(), contract_id, 1);
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+
+    let context = report_context(&client);
+    let cmd = create_test_fills_cmd();
+    let mut collector = FillReportCollector::new(&context, &cmd, UnixNanos::default());
+    for item in executions {
+        collector.push(Ok(item));
+    }
+    let (evidence, _) = collector.finish();
+    let position_report =
+        create_test_ib_position_report(&client, instrument, side, quantity, average_cost);
+    let opening_session = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            None,
+            OrderEvidence {
+                reports: order_reports,
+                open_order_ids: AHashSet::new(),
+            },
+            evidence,
+            vec![position_report],
+        )
+        .unwrap();
+
+    let unresolved = reconcile_startup_snapshot(client, &cache, &opening_session);
+
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+
+    // The restart restores the orders and positions the session persisted
+    let restored = Rc::new(RefCell::new(Cache::default()));
+    restored
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+
+    for order in cache.borrow().orders(None, None, None, None, None) {
+        let order: OrderAny =
+            serde_json::from_str(&serde_json::to_string(&*order).unwrap()).unwrap();
+        restored
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+    }
+
+    for position in cache.borrow().positions(None, None, None, None, None) {
+        let position: Position =
+            serde_json::from_str(&serde_json::to_string(&*position).unwrap()).unwrap();
+        restored
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let (client, _, cache) = create_test_execution_client_with_cache(restored);
+    client
+        .instrument_provider
+        .insert_test_instrument(instrument.clone(), contract_id, 1);
+    let position_report =
+        create_test_ib_position_report(&client, instrument, side, quantity, average_cost);
+    let restart = client
+        .assemble_mass_status(
+            UnixNanos::new(3),
+            None,
+            OrderEvidence {
+                reports: Vec::new(),
+                open_order_ids: AHashSet::new(),
+            },
+            FillEvidence::default(),
+            vec![position_report],
+        )
+        .unwrap();
+    let report = restart.position_reports()[&instrument.id()][0].clone();
+    let unresolved = reconcile_startup_snapshot(client, &cache, &restart);
+
+    (report, unresolved)
+}
+
+// The position in #5428: IB's average cost of 150.35 is the 150.25 entry plus 1.00 of commission
+// over 10 shares, which exceeds the comparison's allowance
+#[rstest]
+fn test_restart_restores_entry_price_of_position_opened_in_earlier_session() {
+    let aapl = InstrumentAny::from(equity_aapl());
+    let executions = vec![
+        Executions::ExecutionData(create_test_stock_execution_data(
+            265_598,
+            123,
+            "exec-aapl-001",
+        )),
+        Executions::CommissionReport(create_test_commission_report("exec-aapl-001", 1.00)),
+    ];
+    let order_report = OrderStatusReport::new(
+        AccountId::from("IB-001"),
+        aapl.id(),
+        None,
+        VenueOrderId::from("123"),
+        OrderSide::Buy.into(),
+        OrderType::Market,
+        TimeInForce::Day,
+        OrderStatus::Filled,
+        Quantity::from(10),
+        Quantity::from(10),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let (report, unresolved) = restart_in_later_session(
+        &aapl,
+        265_598,
+        executions,
+        vec![order_report],
+        (PositionSide::Long, 10, 150.35),
+    );
+
+    assert_eq!(report.avg_px_open, Some(dec!(150.25)));
+    assert_eq!(report.avg_px_open_precision, None);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+// The cache holds a lot opened by a flip as the opening part of the flipping execution, with a
+// share of the commission that IB leaves out of the lot
+#[rstest]
+#[case::reduced(3, (PositionSide::Long, 2, 39_404.36), dec!(7880.75))]
+#[case::flipped_short(4, (PositionSide::Short, 2, 39_412.5), dec!(7882.50))]
+#[case::added_after_flip(
+    8,
+    (PositionSide::Long, 3, 39_407.286_666_666_66),
+    (dec!(7881.25) * dec!(2) + dec!(7881.75)) / dec!(3)
+)]
+fn test_restart_restores_entry_price_from_recorded_mes_session(
+    #[case] count: usize,
+    #[case] position: (PositionSide, u64, f64),
+    #[case] expected: Decimal,
+) {
+    let mes = InstrumentAny::from(create_test_mes_instrument());
+    let mut executions = Vec::new();
+    let mut order_reports = Vec::new();
+
+    for (index, (execution_id, _, action, shares, _, _, perm_id, commission)) in
+        MES_SESSION_EXECUTIONS.iter().take(count).enumerate()
+    {
+        executions.push(Executions::ExecutionData(create_test_mes_execution_data(
+            index,
+        )));
+        executions.push(Executions::CommissionReport(create_test_commission_report(
+            execution_id,
+            *commission,
+        )));
+        let order_side = if *action == "BOT" {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        order_reports.push(OrderStatusReport::new(
+            AccountId::from("IB-001"),
+            mes.id(),
+            None,
+            VenueOrderId::new(format!("PERM-{perm_id}")),
+            order_side.into(),
+            OrderType::Market,
+            TimeInForce::Day,
+            OrderStatus::Filled,
+            Quantity::new(*shares, 0),
+            Quantity::new(*shares, 0),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        ));
+    }
+
+    let (report, unresolved) =
+        restart_in_later_session(&mes, MES_CONTRACT_ID, executions, order_reports, position);
+
+    assert_eq!(report.avg_px_open, Some(expected));
+    assert_eq!(report.avg_px_open_precision, None);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+// IB reports the sum of the positions holding a contract, a window execution whose order the
+// cache knows belongs to one of them, and a restatement leaves the original price in the
+// position's fills
+#[rstest]
+#[case::one_position(1, false, true, false, true)]
+#[case::two_positions(2, false, true, false, false)]
+#[case::restated_fill(1, true, true, false, false)]
+#[case::fill_without_commission(1, false, false, false, false)]
+#[case::other_strategy_round_trip(1, false, true, true, false)]
+fn test_cached_position_fills_requires_one_position_at_its_fill_prices(
+    #[case] position_count: u64,
+    #[case] restated: bool,
+    #[case] commissioned: bool,
+    #[case] other_order_in_window: bool,
+    #[case] expected: bool,
+) {
+    let (client, _, cache) = create_test_execution_client();
+    let aapl = InstrumentAny::from(equity_aapl());
+    cache.borrow_mut().add_instrument(aapl.clone()).unwrap();
+    let mut window = FillEvidence::default();
+
+    if other_order_in_window {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(aapl.id())
+            .client_order_id(ClientOrderId::from("O-OTHER"))
+            .quantity(Quantity::from(5))
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_venue_order_id(
+                &ClientOrderId::from("O-OTHER"),
+                &VenueOrderId::from("PERM-OTHER"),
+                false,
+            )
+            .unwrap();
+        window.reports.push(FillReport::new(
+            client.core.account_id,
+            aapl.id(),
+            VenueOrderId::from("PERM-OTHER"),
+            TradeId::from("T-OTHER"),
+            OrderSide::Buy,
+            Quantity::from(5),
+            Price::from("149.90"),
+            Money::from("1.00 USD"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        ));
+    }
+
+    for index in 0..position_count {
+        let fill = |px: &str| {
+            OrderFilled::new(
+                TraderId::from("TESTER-001"),
+                StrategyId::from(format!("S-{index}").as_str()),
+                aapl.id(),
+                ClientOrderId::from(format!("O-{index}").as_str()),
+                VenueOrderId::from(format!("{index}").as_str()),
+                client.core.account_id,
+                TradeId::from(format!("T-{index}").as_str()),
+                OrderSide::Buy,
+                OrderType::Market,
+                Quantity::from(10),
+                Price::from(px),
+                Currency::USD(),
+                LiquiditySide::Taker,
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                false,
+                Some(PositionId::from(format!("P-{index}").as_str())),
+                commissioned.then(|| Money::from("1.00 USD")),
+                None,
+            )
+        };
+        let mut position = Position::new(&aapl, fill("150.00"));
+        if restated {
+            position.apply(&fill("150.01"));
+        }
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let report = create_test_ib_position_report(
+        &client,
+        &aapl,
+        PositionSide::Long,
+        10 * position_count,
+        150.10,
+    );
+
+    let cached = client.cached_position_fills(&[report], &window);
+
+    assert_eq!(cached.contains_key(&aapl.id()), expected);
+}
+
+// A fill names a split it came from only when its order holds that fill whole, so a fill whose
+// order the cache no longer holds keeps its commission
+#[rstest]
+fn test_cached_position_fills_keeps_commission_without_the_flipping_order() {
+    let (client, _, cache) = create_test_execution_client();
+    let aapl = InstrumentAny::from(equity_aapl());
+    cache.borrow_mut().add_instrument(aapl.clone()).unwrap();
+    let mut fill = OrderFilled::new(
+        TraderId::from("TESTER-001"),
+        StrategyId::from("S-0"),
+        aapl.id(),
+        ClientOrderId::from("O-0"),
+        VenueOrderId::from("0"),
+        client.core.account_id,
+        TradeId::from("T-0"),
+        OrderSide::Buy,
+        OrderType::Market,
+        Quantity::from(10),
+        Price::from("150.00"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        Some(PositionId::from("P-0")),
+        Some(Money::from("1.00 USD")),
+        None,
+    );
+    fill.causation_id = Some(UUID4::new());
+    cache
+        .borrow_mut()
+        .add_position(&Position::new(&aapl, fill), OmsType::Netting)
+        .unwrap();
+    let report = create_test_ib_position_report(&client, &aapl, PositionSide::Long, 10, 150.10);
+
+    let cached = client.cached_position_fills(&[report], &FillEvidence::default());
+
+    assert_eq!(
+        cached[&aapl.id()].fills[0].commission,
+        Money::from("1.00 USD")
     );
 }
 
