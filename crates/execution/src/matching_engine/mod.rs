@@ -19,6 +19,7 @@ pub mod config;
 pub mod ids_generator;
 pub mod inflight;
 pub mod orders;
+pub mod precision;
 
 mod settlement;
 mod spread;
@@ -82,9 +83,10 @@ use ustr::Ustr;
 
 use self::{
     config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
-    ids_generator::IdsGenerator,
+    ids_generator::{IdsCounters, IdsGenerator},
     inflight::InflightOrders,
     orders::{MatchingOrders, OtoCommand},
+    precision::DataPrecision,
 };
 use crate::{
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
@@ -1561,28 +1563,21 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    fn check_price_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
-        let expected = self.instrument.price_precision();
-        if actual != expected {
-            anyhow::bail!(
-                "Invalid {field} precision {actual}, expected {expected} for {}",
-                self.instrument.id()
-            );
+    // Returns the precision market data for this engine's instrument must match
+    fn data_precision(&self) -> DataPrecision {
+        DataPrecision {
+            instrument_id: self.instrument.id(),
+            price_precision: self.instrument.price_precision(),
+            size_precision: self.instrument.size_precision(),
         }
+    }
 
-        Ok(())
+    fn check_price_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
+        self.data_precision().check_price(actual, field)
     }
 
     fn check_size_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
-        let expected = self.instrument.size_precision();
-        if actual != expected {
-            anyhow::bail!(
-                "Invalid {field} precision {actual}, expected {expected} for {}",
-                self.instrument.id()
-            );
-        }
-
-        Ok(())
+        self.data_precision().check_size(actual, field)
     }
 
     fn log_precision_mismatch(
@@ -1718,10 +1713,8 @@ impl OrderMatchingEngine {
         log::debug!("Processing {delta}");
 
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
-        if matches!(delta.action, BookAction::Add | BookAction::Update) {
-            self.check_price_precision(delta.order.price.precision, "delta order price")?;
-            self.check_size_precision(delta.order.size.precision, "delta order size")?;
-        }
+        self.data_precision()
+            .check_deltas(std::slice::from_ref(delta))?;
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
@@ -1777,12 +1770,7 @@ impl OrderMatchingEngine {
         log::debug!("Processing {deltas}");
 
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
-        for delta in &deltas.deltas {
-            if matches!(delta.action, BookAction::Add | BookAction::Update) {
-                self.check_price_precision(delta.order.price.precision, "delta order price")?;
-                self.check_size_precision(delta.order.size.precision, "delta order size")?;
-            }
-        }
+        self.data_precision().check_deltas(&deltas.deltas)?;
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
@@ -1913,23 +1901,7 @@ impl OrderMatchingEngine {
         log::debug!("Processing OrderBookDepth for {}", depth.instrument_id);
 
         // Validate precision for non-padding entries
-        for order in &depth.bids {
-            if order.side.is_none() || !order.size.is_positive() {
-                continue;
-            }
-
-            self.check_price_precision(order.price.precision, "bid price")?;
-            self.check_size_precision(order.size.precision, "bid size")?;
-        }
-
-        for order in &depth.asks {
-            if order.side.is_none() || !order.size.is_positive() {
-                continue;
-            }
-
-            self.check_price_precision(order.price.precision, "ask price")?;
-            self.check_size_precision(order.size.precision, "ask size")?;
-        }
+        self.data_precision().check_depth(depth)?;
 
         let top_bid = Self::first_valid_depth_order(&depth.bids, OrderSide::Buy);
         let top_ask = Self::first_valid_depth_order(&depth.asks, OrderSide::Sell);
@@ -2993,6 +2965,41 @@ impl OrderMatchingEngine {
     #[must_use]
     pub const fn is_expiration_processed(&self) -> bool {
         self.expiration_processed
+    }
+
+    /// Returns the counters of the engine's identifier generator.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn ids_counters(&self) -> IdsCounters {
+        self.ids_generator.counters()
+    }
+
+    /// Puts a newly built engine in the state of an earlier engine for the same instrument and
+    /// raw ID whose expiration was processed: expired without settling or canceling anything
+    /// again, continuing the earlier identifier counters, and knowing the trader's account.
+    ///
+    /// Only for a newly built engine which has processed no data or orders, built to answer for
+    /// an instrument whose engine the venue dropped once nothing remained open for it. On any
+    /// other engine it would leave resting orders matching and rewind the identifier sequences.
+    #[doc(hidden)]
+    pub fn restore_expired(
+        &mut self,
+        counters: IdsCounters,
+        account: Option<(TraderId, AccountId)>,
+    ) {
+        debug_assert!(
+            !self.expiration_processed
+                && self.book.update_count == 0
+                && self.core.get_orders().is_empty()
+                && self.account_ids.is_empty()
+                && self.ids_generator.counters() == IdsCounters::default(),
+            "restore_expired requires a newly built engine"
+        );
+        self.expiration_processed = true;
+        self.ids_generator.set_counters(counters);
+        if let Some((trader_id, account_id)) = account {
+            self.account_ids.insert(trader_id, account_id);
+        }
     }
 
     /// Returns whether tracked fills still await acknowledgement in cached positions.

@@ -83,6 +83,54 @@ When driving `SimulatedExchange` directly, schedule expiry processing after that
 or explicitly set `defer_option_settlement` to `false` for immediate settlement. Immediate settlement
 can use an **older underlying price** if an update with the same timestamp has yet to be processed.
 
+### Retiring expired instruments
+
+`SimulatedVenueConfig.retire_expired_instruments` defaults to `false`. When enabled, each expiry timer
+retires every instrument whose expiration has been processed and whose expiration time has passed, once
+the venue holds nothing open for it: no open orders or positions, open orders linked to its orders,
+pending fills, queued or inflight commands, or pending funding or option variation, no spread on the
+venue has it as a leg, and the cache holds its definition or none. An
+instrument therefore retires on a later expiry timer of its venue, and the venue's last expiry is never
+retired automatically. Binary options and futures-style options are not retired.
+`BacktestEngine.retire_instrument` retires one instrument explicitly under the same conditions.
+
+A retired instrument's matching engine and book are dropped, and the exchange keeps only its raw ID,
+expiration, identifier counters, price and size precision, and a fingerprint of its definition, plus
+its initial definition if replay changed it. The exchange leaves the cache's definition in place.
+Exchange memory then holds the live matching engines plus this small entry per retired instrument;
+instruments that are excluded, or not yet safe to retire, keep their engines.
+
+Every order, fill, position, and account event, and so every report, is the same as with the option
+disabled, except that:
+
+- The instrument's exchange state is gone. Book and matching engine queries, `instrument_ids`, and the
+  `ExchangeContext` passed to simulation modules report it absent.
+- Its market data still runs the simulation modules' pre-processing and the bar execution check, and
+  fails with the error its expired engine would return for a price or size precision mismatch, or for a
+  book delta with neither a side nor an order ID, before it is dropped. On an L2 or L3 book, an add with
+  no side but an order ID fails, since only the dropped book could resolve its side. Data its expired
+  engine would skip with a warning, such as a quote, trade, or bar at the wrong precision or
+  out-of-order book data, is dropped without the warning. Market data for
+  a spread that was never added, and whose legs include a retired instrument, is checked against the
+  spread's definition and dropped too, and trading that spread fails with an error naming it and halts
+  the venue until reset.
+- Commands for it, including contingent commands, run on a temporary matching engine built from the
+  cached definition. Adding the same definition again is a no-op, a different one is an error, and a
+  replayed redefinition is applied to the cache. A retired instrument's cached definition may be
+  purged once nothing will trade it again. If it was purged, or changed outside replay (including its
+  expiration), a command fails with an error naming the instrument and halts the venue, and a changed
+  redefinition and `reset` fail with that error unless replay has already changed the definition,
+  which keeps its initial one. Recovering needs the same definition added to the cache directly,
+  since adding a registered instrument to the engine does not cache it, and then a reset. A position
+  opened through such an edit, such as a physical delivery onto the instrument, is not detected.
+- A spread whose legs include a retired instrument cannot be added, as it would trade an expired
+  contract.
+
+Reset rebuilds every retired engine in its original order before the cache is reset, so the next run
+trades exactly as without retirement, and retires the instruments again as it goes. A replay that
+changes only a definition's timestamps is not kept, so after reset the cache holds the last replayed
+`ts_event` and `ts_init` until replay adds the definition again.
+
 ### Command settling
 
 #### Same-cycle commands
