@@ -82,7 +82,7 @@ use ustr::Ustr;
 
 use self::{
     config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
-    ids_generator::IdsGenerator,
+    ids_generator::{IdsCounters, IdsGenerator},
     inflight::InflightOrders,
     orders::{MatchingOrders, OtoCommand},
 };
@@ -2993,6 +2993,41 @@ impl OrderMatchingEngine {
     #[must_use]
     pub const fn is_expiration_processed(&self) -> bool {
         self.expiration_processed
+    }
+
+    /// Returns the counters of the engine's identifier generator.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn ids_counters(&self) -> IdsCounters {
+        self.ids_generator.counters()
+    }
+
+    /// Puts a newly built engine in the state of an earlier engine for the same instrument and
+    /// raw ID whose expiration was processed: expired without settling or canceling anything
+    /// again, continuing the earlier identifier counters, and knowing the trader's account.
+    ///
+    /// Only for a newly built engine which has processed no data or orders, built to answer for
+    /// an instrument whose engine the venue dropped once nothing remained open for it. On any
+    /// other engine it would leave resting orders matching and rewind the identifier sequences.
+    #[doc(hidden)]
+    pub fn restore_expired(
+        &mut self,
+        counters: IdsCounters,
+        account: Option<(TraderId, AccountId)>,
+    ) {
+        debug_assert!(
+            !self.expiration_processed
+                && self.book.update_count == 0
+                && self.core.get_orders().is_empty()
+                && self.account_ids.is_empty()
+                && self.ids_generator.counters() == IdsCounters::default(),
+            "restore_expired requires a newly built engine"
+        );
+        self.expiration_processed = true;
+        self.ids_generator.set_counters(counters);
+        if let Some((trader_id, account_id)) = account {
+            self.account_ids.insert(trader_id, account_id);
+        }
     }
 
     /// Returns whether tracked fills still await acknowledgement in cached positions.

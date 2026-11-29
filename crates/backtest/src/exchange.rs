@@ -41,6 +41,7 @@ use nautilus_execution::{
     matching_engine::{
         OrderMatchingEngine,
         config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+        ids_generator::IdsCounters,
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
     },
@@ -67,7 +68,7 @@ use nautilus_model::{
         AccountState, FundingSettlement, OrderEventAny, OrderUpdated, PositionAdjusted,
         PositionEvent,
     },
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, Venue, parse_generic_spread_id_legs},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::{Order, OrderAny},
@@ -215,7 +216,33 @@ pub struct SimulatedExchange {
     price_protection_points: u32,
     liquidation_trigger_ratio: Option<LiquidationRatio>,
     liquidation_cancel_open_orders: bool,
+    retire_expired_instruments: bool,
+    retired_instruments: AHashMap<InstrumentId, RetiredInstrument>,
 }
+
+/// What a retired instrument keeps of its matching engine.
+///
+/// A command routed to the instrument runs on a temporary engine built from the cached
+/// definition, which must match the fingerprint kept here, and continues the identifier
+/// counters kept here. The initial definition is kept only if the replay changed the definition, for reset
+/// to restore, and is boxed because a long run keeps an entry for every instrument it retires.
+#[derive(Debug)]
+struct RetiredInstrument {
+    raw_id: u32,
+    expiration_ns: UnixNanos,
+    fingerprint: DefinitionFingerprint,
+    ids_counters: IdsCounters,
+    initial_instrument: Option<Box<InstrumentAny>>,
+}
+
+/// The first 128 bits of the BLAKE3 hash of a definition, serialized as
+/// `instrument_definitions_match` compares it, without its event timestamps.
+///
+/// It identifies the exchange's definition of a retired instrument against the cache, which
+/// the caller can change. BLAKE3 is a cryptographic hash, already used for canonical result
+/// fingerprints, so matching a different definition by chance needs about 2^64 definitions,
+/// unlike a 64-bit or keyed `std` hash.
+type DefinitionFingerprint = [u8; 16];
 
 impl Debug for SimulatedExchange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -312,6 +339,8 @@ impl SimulatedExchange {
                 .then(|| LiquidationRatio::new(config.liquidation_trigger_ratio))
                 .transpose()?,
             liquidation_cancel_open_orders: config.liquidation_cancel_open_orders,
+            retire_expired_instruments: config.retire_expired_instruments,
+            retired_instruments: AHashMap::new(),
         })
     }
 
@@ -399,7 +428,8 @@ impl SimulatedExchange {
         self.book_type
     }
 
-    /// Returns an iterator over the instrument IDs registered with this exchange.
+    /// Returns an iterator over the instrument IDs registered with this exchange, excluding
+    /// retired instruments.
     pub fn instrument_ids(&self) -> impl Iterator<Item = &InstrumentId> {
         self.instruments.keys()
     }
@@ -407,7 +437,8 @@ impl SimulatedExchange {
     /// Returns whether `instrument` is already registered with this exchange, failing when its
     /// ID is registered with a different definition.
     ///
-    /// Definitions are compared without their event timestamps.
+    /// Definitions are compared without their event timestamps. A retired instrument stays
+    /// registered, and is compared by the fingerprint of its definition.
     ///
     /// # Errors
     ///
@@ -417,6 +448,15 @@ impl SimulatedExchange {
         &self,
         instrument: &InstrumentAny,
     ) -> anyhow::Result<bool> {
+        if let Some(retired) = self.retired_instruments.get(&instrument.id()) {
+            anyhow::ensure!(
+                definition_fingerprint(instrument) == Some(retired.fingerprint),
+                "Instrument {} is already registered with a different definition",
+                instrument.id()
+            );
+            return Ok(true);
+        }
+
         match self.instruments.get(&instrument.id()) {
             None => Ok(false),
             Some(existing) if instrument_definitions_match(existing, instrument) => Ok(true),
@@ -499,9 +539,42 @@ impl SimulatedExchange {
             return Ok(());
         }
 
+        // A spread fill would open a position in a retired leg, after it expired
+        if instrument.is_spread()
+            && let Some(leg) = self.retired_spread_leg(&instrument.id())
+        {
+            anyhow::bail!(
+                "Cannot add spread {}: its leg {leg} is retired",
+                instrument.id()
+            );
+        }
+
         OrderMatchingEngine::validate_account_instrument(self.account_type, &instrument)?;
         self.validate_option_variation_instrument(&instrument)?;
 
+        let instrument_id = instrument.id();
+        let raw_id = self
+            .last_raw_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("matching engine raw ID exhausted at u32::MAX"))?;
+        self.last_raw_id = raw_id;
+        let matching_engine = self.new_matching_engine(instrument.clone(), raw_id);
+
+        if instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
+            && let Some(expiration) = instrument.expiration_ns().filter(|ts| !ts.is_zero())
+        {
+            self.option_variation_expirations
+                .insert((expiration, instrument_id));
+        }
+
+        self.instruments.insert(instrument_id, instrument);
+        self.matching_engines.insert(instrument_id, matching_engine);
+
+        log::info!("Added instrument {instrument_id} and created matching engine");
+        Ok(())
+    }
+
+    fn new_matching_engine(&self, instrument: InstrumentAny, raw_id: u32) -> OrderMatchingEngine {
         let price_protection = if self.price_protection_points == 0 {
             None
         } else {
@@ -526,14 +599,8 @@ impl SimulatedExchange {
             .defer_option_settlement(self.defer_option_settlement)
             .maybe_price_protection_points(price_protection)
             .build();
-        let instrument_id = instrument.id();
-        let raw_id = self
-            .last_raw_id
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("matching engine raw ID exhausted at u32::MAX"))?;
-        self.last_raw_id = raw_id;
         let mut matching_engine = OrderMatchingEngine::new(
-            instrument.clone(),
+            instrument,
             raw_id,
             self.fill_model.clone(),
             self.fee_model.clone(),
@@ -549,28 +616,50 @@ impl SimulatedExchange {
             matching_engine.set_event_handler(Rc::clone(handler));
         }
 
-        if instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
-            && let Some(expiration) = instrument.expiration_ns().filter(|ts| !ts.is_zero())
-        {
-            self.option_variation_expirations
-                .insert((expiration, instrument_id));
-        }
-
-        self.instruments.insert(instrument_id, instrument);
         matching_engine.set_inflight_orders(self.inflight_orders.clone());
         matching_engine.set_matching_orders(self.matching_orders.clone());
-        self.matching_engines.insert(instrument_id, matching_engine);
-
-        log::info!("Added instrument {instrument_id} and created matching engine");
-        Ok(())
+        matching_engine
     }
 
     /// Applies replay definitions using the existing matching engine lifecycle.
+    ///
+    /// A retired instrument's definition is checked and cached as its expired engine's would be,
+    /// keeping the initial definition the first time the replay changes it.
     pub(crate) fn update_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
         let instrument_id = instrument.id();
         self.validate_option_variation_instrument(instrument)?;
 
-        if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
+        if let Some(retired) = self.retired_instruments.get(&instrument_id) {
+            anyhow::ensure!(
+                instrument.expiration_ns() == Some(retired.expiration_ns),
+                "Cannot change expiration for instrument {instrument_id} during replay"
+            );
+
+            // A retired instrument is never a futures-style option
+            anyhow::ensure!(
+                instrument.premium_style() != Some(OptionPremiumStyle::FuturesStyle),
+                "Cannot change option variation terms for {instrument_id} during replay"
+            );
+
+            let fingerprint = definition_fingerprint(instrument).ok_or_else(|| {
+                anyhow::anyhow!("Cannot fingerprint definition of instrument {instrument_id}")
+            })?;
+            let changed = fingerprint != retired.fingerprint;
+
+            // The first change keeps the definition it replaces, for reset to restore
+            let initial = match retired.initial_instrument {
+                None if changed => Some(self.retired_definition(instrument_id, retired)?),
+                _ => None,
+            };
+            self.cache.borrow_mut().add_instrument(instrument.clone())?;
+
+            if let Some(retired) = self.retired_instruments.get_mut(&instrument_id) {
+                retired.fingerprint = fingerprint;
+                if let Some(initial) = initial {
+                    retired.initial_instrument = Some(Box::new(initial));
+                }
+            }
+        } else if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
             anyhow::ensure!(
                 instrument.expiration_ns() == engine.instrument.expiration_ns()
                     || matches!(
@@ -935,6 +1024,10 @@ impl SimulatedExchange {
     }
 
     /// Processes instrument expirations due at the given timestamp.
+    ///
+    /// When the venue retires expired instruments, this then retires every instrument which
+    /// [`Self::retire_instrument`] accepts. One which is not yet safe to retire is retried on the
+    /// next expiration pass.
     pub fn process_instrument_expirations(&mut self, ts_now: UnixNanos) {
         for matching_engine in self.matching_engines.values_mut() {
             if matching_engine
@@ -947,6 +1040,408 @@ impl SimulatedExchange {
         }
 
         self.drain_oto_commands();
+
+        if self.retire_expired_instruments {
+            self.retire_settled_instruments(ts_now);
+        }
+    }
+
+    /// Retires an expired instrument, dropping its matching engine until [`Self::reset`].
+    ///
+    /// Every order, fill, position and account event, and so every report, is the same as
+    /// without retirement, with these differences:
+    /// - The instrument's exchange state is gone: book and engine queries,
+    ///   [`Self::instrument_ids`], and the simulation module context report it absent.
+    /// - Its market data still runs the simulation modules' pre-processing and the bar
+    ///   execution check, but no matching engine validates or processes it. Market data for a
+    ///   spread not yet added whose legs include it is dropped too, and trading that spread
+    ///   fails closed with an error naming it.
+    /// - A command for it runs on a temporary engine built from the cached definition, in the
+    ///   expired state, continuing the identifier counters a command can observe. If that
+    ///   definition was purged from the cache, or changed outside replay (including its
+    ///   expiration), a command fails with an error naming the instrument and halts processing,
+    ///   and a changed redefinition and a reset fail with that error unless replay has already
+    ///   changed the definition, which keeps its initial one. Recovering needs the same
+    ///   definition added to the cache directly, as adding a registered instrument to the engine
+    ///   does not cache it, and then a reset. A position opened in it through such an edit,
+    ///   such as a physical delivery, is not detected.
+    /// - A spread whose legs include it cannot be added.
+    ///
+    /// The instrument must have had its expiration processed and passed its expiration time,
+    /// after which no physical delivery can open a position in it, so it retires on a later
+    /// expiry timer of the venue and the venue's last expiry is never retired automatically.
+    /// The cache must hold its definition or none, and the venue must hold no pending fills,
+    /// queued or inflight commands, pending funding rates, or pending option variation for it,
+    /// no open order for it in the cache or its matching engine, no open order linked to one of
+    /// its orders, no open position in it, and no spread with it as a leg. Binary options and
+    /// futures-style options are not retired.
+    ///
+    /// The instrument stays registered, keeping its raw ID, expiration, definition fingerprint
+    /// and identifier counters, and its initial definition only if the replay changed it.
+    /// Reset rebuilds its engine from that initial definition, or else the cached one, so a
+    /// rerun trades as without retirement. Retiring a retired instrument is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument has no matching engine or is not safe to retire.
+    pub fn retire_instrument(&mut self, instrument_id: InstrumentId) -> anyhow::Result<()> {
+        if self.retired_instruments.contains_key(&instrument_id) {
+            return Ok(());
+        }
+
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let spread_legs = self.spread_legs();
+        let retired = self
+            .check_retirable(instrument_id, ts_now, &spread_legs)
+            .map_err(|refusal| anyhow::anyhow!("Cannot retire {instrument_id}: {refusal}"))?;
+        self.matching_engines.shift_remove(&instrument_id);
+        self.store_retired(instrument_id, retired);
+        self.release_capacity();
+        log::debug!("Retired instrument {instrument_id}");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_instrument_count(&self) -> usize {
+        self.retired_instruments.len()
+    }
+
+    /// Returns the IDs of the instruments retired from this exchange.
+    pub(crate) fn retired_instrument_ids(&self) -> impl Iterator<Item = &InstrumentId> {
+        self.retired_instruments.keys()
+    }
+
+    fn retire_settled_instruments(&mut self, ts_now: UnixNanos) {
+        // Binary and futures-style options are never retired
+        let candidates: Vec<InstrumentId> = self
+            .matching_engines
+            .iter()
+            .filter(|(_, engine)| {
+                engine.is_expiration_processed()
+                    && !matches!(engine.instrument, InstrumentAny::BinaryOption(_))
+                    && engine.instrument.premium_style() != Some(OptionPremiumStyle::FuturesStyle)
+            })
+            .map(|(instrument_id, _)| *instrument_id)
+            .collect();
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        let spread_legs = self.spread_legs();
+        let mut retired = AHashSet::new();
+
+        for instrument_id in candidates {
+            // An instrument not yet safe to retire is retried on the next pass
+            if let Ok(entry) = self.check_retirable(instrument_id, ts_now, &spread_legs) {
+                retired.insert(instrument_id);
+                self.store_retired(instrument_id, entry);
+            }
+        }
+
+        if retired.is_empty() {
+            return;
+        }
+
+        // Retain preserves the remaining engines' order, so iteration stays deterministic
+        self.matching_engines
+            .retain(|instrument_id, _| !retired.contains(instrument_id));
+        self.release_capacity();
+        log::debug!("Retired {} expired instruments", retired.len());
+    }
+
+    // Releases capacity a rolling book leaves behind as its instruments retire
+    fn release_capacity(&mut self) {
+        if self.matching_engines.len() < self.matching_engines.capacity() / 4 {
+            self.matching_engines.shrink_to_fit();
+        }
+
+        if self.instruments.len() < self.instruments.capacity() / 4 {
+            self.instruments.shrink_to_fit();
+        }
+    }
+
+    // Checks the conditions cheapest first, returning why the instrument is not safe to retire
+    fn check_retirable(
+        &mut self,
+        instrument_id: InstrumentId,
+        ts_now: UnixNanos,
+        spread_legs: &AHashSet<InstrumentId>,
+    ) -> Result<RetiredInstrument, &'static str> {
+        let Some(engine) = self.matching_engines.get_mut(&instrument_id) else {
+            return Err("no matching engine");
+        };
+        let instrument = &engine.instrument;
+        if matches!(instrument, InstrumentAny::BinaryOption(_)) {
+            return Err("binary options settle on resolution");
+        }
+
+        // Closes and resets read the definition of a futures-style option after expiry
+        if instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle) {
+            return Err("futures-style options clear variation after expiry");
+        }
+
+        if !engine.is_expiration_processed() {
+            return Err("expiration has not been processed");
+        }
+
+        // Physical delivery can open a position in an underlying until its expiration time,
+        // including after its own expiration pass, and the expiry settlement of an option never
+        // delivers an underlying past it. So no position opens once that time has passed.
+        let Some(expiration_ns) = instrument
+            .expiration_ns()
+            .filter(|ns| *ns != UnixNanos::default() && *ns < ts_now)
+        else {
+            return Err("expiration time has not passed");
+        };
+
+        // A spread fill opens positions in its legs whether or not they have expired
+        if spread_legs.contains(&instrument_id) {
+            return Err("a spread on the venue has it as a leg");
+        }
+
+        if engine.has_pending_fills() {
+            return Err("fills are pending");
+        }
+
+        if !engine.get_open_orders().is_empty() {
+            return Err("its matching engine holds orders");
+        }
+
+        {
+            let cache = self.cache.borrow();
+            if cache.has_positions_open(Some(&self.id), Some(&instrument_id), None, None, None) {
+                return Err("positions are open");
+            }
+
+            let orders = cache.orders(Some(&self.id), Some(&instrument_id), None, None, None);
+            if !orders.iter().all(|order| order.is_closed()) {
+                return Err("orders are not closed");
+            }
+
+            // A contingent order in another instrument can still act on a closed order here,
+            // such as a full-trigger OTO child resizing its parent
+            if orders.iter().any(|order| {
+                order.linked_order_ids().is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| cache.order(id).is_some_and(|linked| !linked.is_closed()))
+                })
+            }) {
+                return Err("orders linked to its orders are open");
+            }
+        }
+
+        if self
+            .message_queue
+            .iter()
+            .any(|command| command.instrument_id() == instrument_id)
+            || self
+                .inflight_queue
+                .iter()
+                .any(|inflight| inflight.command.instrument_id() == instrument_id)
+        {
+            return Err("commands are queued or inflight");
+        }
+
+        if self
+            .pending_funding_rates
+            .keys()
+            .any(|(_, id)| *id == instrument_id)
+        {
+            return Err("funding rates are pending");
+        }
+
+        if self
+            .option_variation_expirations
+            .iter()
+            .any(|(_, id)| *id == instrument_id)
+        {
+            return Err("option variation is pending");
+        }
+
+        // A caller that purged the definition can still retire it, as a later path that needs the
+        // cached definition checks it against this fingerprint, but a different cached definition
+        // would make the temporary engine diverge from the engine it replaces
+        let Some(fingerprint) = definition_fingerprint(&engine.instrument) else {
+            return Err("its definition cannot be fingerprinted");
+        };
+        if self
+            .cache
+            .borrow()
+            .instrument(&instrument_id)
+            .is_some_and(|cached| definition_fingerprint(cached) != Some(fingerprint))
+        {
+            return Err("the cache holds a different definition");
+        }
+
+        Ok(RetiredInstrument {
+            raw_id: engine.raw_id,
+            expiration_ns,
+            fingerprint,
+            ids_counters: engine.ids_counters(),
+            initial_instrument: None,
+        })
+    }
+
+    // Returns a retired leg of a generic spread
+    fn retired_spread_leg(&self, instrument_id: &InstrumentId) -> Option<InstrumentId> {
+        if self.retired_instruments.is_empty() {
+            return None;
+        }
+
+        parse_generic_spread_id_legs(instrument_id)
+            .ok()?
+            .into_iter()
+            .map(|(leg, _)| leg)
+            .find(|leg| self.retired_instruments.contains_key(leg))
+    }
+
+    // Returns the legs of the venue's spreads, which a spread fill trades
+    fn spread_legs(&self) -> AHashSet<InstrumentId> {
+        self.matching_engines
+            .values()
+            .filter(|engine| engine.instrument.is_spread())
+            .filter_map(|engine| parse_generic_spread_id_legs(&engine.instrument.id()).ok())
+            .flatten()
+            .map(|(instrument_id, _)| instrument_id)
+            .collect()
+    }
+
+    fn store_retired(&mut self, instrument_id: InstrumentId, mut retired: RetiredInstrument) {
+        let instrument = self.instruments.remove(&instrument_id);
+
+        // An initial definition is only needed if the replay changed the definition
+        retired.initial_instrument = self
+            .initial_instruments
+            .remove(&instrument_id)
+            .filter(|initial| {
+                instrument
+                    .as_ref()
+                    .is_none_or(|instrument| !instrument_definitions_match(initial, instrument))
+            })
+            .map(Box::new);
+        self.retired_instruments.insert(instrument_id, retired);
+    }
+
+    // Returns a retired instrument's cached definition, failing if the caller purged it from the
+    // cache or replaced it with a different definition
+    fn retired_definition(
+        &self,
+        instrument_id: InstrumentId,
+        retired: &RetiredInstrument,
+    ) -> anyhow::Result<InstrumentAny> {
+        let Some(instrument) = self.cache.borrow().instrument(&instrument_id).cloned() else {
+            anyhow::bail!("Retired instrument {instrument_id} is no longer in the cache");
+        };
+        anyhow::ensure!(
+            definition_fingerprint(&instrument) == Some(retired.fingerprint),
+            "Retired instrument {instrument_id} has a different definition in the cache"
+        );
+        Ok(instrument)
+    }
+
+    // Runs `process` on the instrument's matching engine, returning false if it has none. A
+    // retired instrument's runs on a temporary engine with its raw ID and cached definition,
+    // marked expired without expiring again and knowing the account, so it answers as the
+    // expired engine would have. It continues the venue order ID counter, which a cancel names.
+    // The trade and position counters are carried but never observed, as an expired engine
+    // fills nothing; the expired engine kept advancing its trade counter on bars
+    fn with_matching_engine(
+        &mut self,
+        instrument_id: InstrumentId,
+        process: impl FnOnce(&mut OrderMatchingEngine),
+    ) -> anyhow::Result<bool> {
+        if let Some(matching_engine) = self.matching_engines.get_mut(&instrument_id) {
+            process(matching_engine);
+            return Ok(true);
+        }
+
+        let Some(retired) = self.retired_instruments.get(&instrument_id) else {
+            // A spread with a retired leg is never added, as it would trade an expired contract
+            if let Some(leg) = self.retired_spread_leg(&instrument_id) {
+                anyhow::bail!("Cannot trade spread {instrument_id}: its leg {leg} is retired");
+            }
+            return Ok(false);
+        };
+        let instrument = self.retired_definition(instrument_id, retired)?;
+
+        // The expired engine knew the trader's account once any of the trader's orders reached
+        // it. Each order reaching it was answered at that first touch, and every later path
+        // reading the account concerns such an order, so the venue's one account answers as
+        // the expired engine would, and the engine's event builders never miss it
+        let account = self.exec_client.as_ref().map(|client| {
+            (
+                msgbus::get_message_bus().borrow().trader_id,
+                client.account_id(),
+            )
+        });
+        let mut matching_engine = self.new_matching_engine(instrument, retired.raw_id);
+        matching_engine.restore_expired(retired.ids_counters, account);
+
+        process(&mut matching_engine);
+
+        if let Some(retired) = self.retired_instruments.get_mut(&instrument_id) {
+            retired.ids_counters = matching_engine.ids_counters();
+        }
+        Ok(true)
+    }
+
+    // Halts processing until reset when a command cannot run on a retired instrument, because
+    // its definition is unavailable or it is a leg of the spread traded: the latch refuses
+    // further commands, the commands already queued are dropped, and inflight ones never run
+    fn fail_retired_routing(&mut self, error: &anyhow::Error) {
+        log::error!("{error:#}");
+        self.callback_error
+            .get_or_insert_with(|| format!("{error:#}"));
+        self.message_queue.clear();
+        while self.matching_orders.pop_command().is_some() {}
+    }
+
+    // Rebuilds every retired instrument's matching engine with its raw ID, in its original
+    // position, from its initial definition or else its cached one. Every definition is resolved
+    // first, in raw ID order, so a missing one fails on the same instrument and changes nothing
+    fn rebuild_retired_engines(&mut self) -> anyhow::Result<()> {
+        if self.retired_instruments.is_empty() {
+            return Ok(());
+        }
+
+        let mut retired: Vec<(u32, InstrumentId)> = self
+            .retired_instruments
+            .iter()
+            .map(|(instrument_id, retired)| (retired.raw_id, *instrument_id))
+            .collect();
+        retired.sort_unstable();
+
+        let instruments = retired
+            .iter()
+            .map(|(_, instrument_id)| {
+                let entry = &self.retired_instruments[instrument_id];
+                match &entry.initial_instrument {
+                    Some(initial) => Ok(InstrumentAny::clone(initial)),
+                    None => self.retired_definition(*instrument_id, entry),
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|e| anyhow::anyhow!("Cannot rebuild retired instrument engines: {e:#}"))?;
+
+        for ((raw_id, instrument_id), instrument) in retired.into_iter().zip(instruments) {
+            let matching_engine = self.new_matching_engine(instrument.clone(), raw_id);
+            self.matching_engines.insert(instrument_id, matching_engine);
+            self.instruments.insert(instrument_id, instrument);
+
+            if let Some(initial) = self
+                .retired_instruments
+                .remove(&instrument_id)
+                .and_then(|retired| retired.initial_instrument)
+            {
+                self.initial_instruments.insert(instrument_id, *initial);
+            }
+        }
+
+        // Engines are added in raw ID order
+        self.matching_engines
+            .sort_unstable_by(|_, a, _, b| a.raw_id.cmp(&b.raw_id));
+        Ok(())
     }
 
     /// Returns unprocessed instrument expirations for timer scheduling.
@@ -1303,6 +1798,12 @@ impl SimulatedExchange {
         instrument_id: InstrumentId,
         process: impl FnOnce(&mut OrderMatchingEngine) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        // A retired instrument's expired engine held no orders, so its data is dropped
+        if self.retired_instruments.contains_key(&instrument_id) {
+            self.drain_oto_commands();
+            return Ok(());
+        }
+
         if !self.matching_engines.contains_key(&instrument_id) {
             let instrument = {
                 let cache = self.cache.as_ref().borrow();
@@ -1310,6 +1811,17 @@ impl SimulatedExchange {
             };
 
             if let Some(instrument) = instrument {
+                // A spread with a retired leg is never traded, so its data is dropped
+                if instrument.is_spread()
+                    && let Some(leg) = self.retired_spread_leg(&instrument_id)
+                {
+                    log::warn!(
+                        "Dropping data for spread {instrument_id}: its leg {leg} is retired"
+                    );
+                    self.drain_oto_commands();
+                    return Ok(());
+                }
+
                 self.add_instrument(instrument)?;
             } else {
                 anyhow::bail!("No matching engine found for instrument {instrument_id}");
@@ -1574,7 +2086,9 @@ impl SimulatedExchange {
     }
 
     fn prepare_funding_instrument(&mut self, instrument_id: InstrumentId) -> bool {
-        if self.matching_engines.contains_key(&instrument_id) {
+        if self.matching_engines.contains_key(&instrument_id)
+            || self.retired_instruments.contains_key(&instrument_id)
+        {
             return true;
         }
 
@@ -1847,8 +2361,15 @@ impl SimulatedExchange {
     ///
     /// # Errors
     ///
-    /// Returns an error if a simulation module cannot reset.
+    /// Returns an error if a simulation module cannot reset, or a retired instrument's engine
+    /// cannot be rebuilt because its cached definition was purged or changed. The exchange is then left
+    /// unchanged and refuses further processing until a reset succeeds.
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        if let Err(e) = self.rebuild_retired_engines() {
+            self.callback_error = Some(format!("{e:#}"));
+            return Err(e);
+        }
+
         if !self.account_at_starting_balances() {
             self.generate_fresh_account_state();
         }
@@ -2091,7 +2612,9 @@ impl SimulatedExchange {
         self.inflight_orders.remove(&command);
         let instrument_id = command.instrument_id();
         assert!(
-            self.matching_engines.contains_key(&instrument_id),
+            self.matching_engines.contains_key(&instrument_id)
+                || self.retired_instruments.contains_key(&instrument_id)
+                || self.retired_spread_leg(&instrument_id).is_some(),
             "Matching engine not found for instrument {instrument_id}",
         );
 
@@ -2112,36 +2635,41 @@ impl SimulatedExchange {
             return;
         }
 
-        if let Some(matching_engine) = self.matching_engines.get_mut(&instrument_id) {
-            match command {
-                TradingCommand::SubmitOrder(command) => {
-                    let mut order = self
-                        .cache
-                        .borrow()
-                        .order(&command.client_order_id)
-                        .map(|o| o.clone())
-                        .expect("Order must exist in cache");
-                    matching_engine.process_order(&mut order, account_id);
-                }
-                TradingCommand::ModifyOrder(ref command) => {
-                    matching_engine.process_modify(command, account_id);
-                }
-                TradingCommand::ModifyOrders(ref command) => {
-                    matching_engine.process_batch_modify(command, account_id);
-                }
-                TradingCommand::CancelOrder(ref command) => {
-                    matching_engine.process_cancel(command, account_id);
-                }
-                TradingCommand::CancelOrders(ref command) => {
-                    matching_engine.process_batch_cancel(command, account_id);
-                }
-                TradingCommand::CancelAllOrders(ref command) => {
-                    matching_engine.process_cancel_all(command, account_id);
-                }
-                _ => {}
+        let cache = Rc::clone(&self.cache);
+        let processed = self.with_matching_engine(instrument_id, |matching_engine| match command {
+            TradingCommand::SubmitOrder(command) => {
+                let mut order = cache
+                    .borrow()
+                    .order(&command.client_order_id)
+                    .map(|o| o.clone())
+                    .expect("Order must exist in cache");
+                matching_engine.process_order(&mut order, account_id);
             }
-        } else {
-            panic!("Matching engine not found for instrument {instrument_id}");
+            TradingCommand::ModifyOrder(ref command) => {
+                matching_engine.process_modify(command, account_id);
+            }
+            TradingCommand::ModifyOrders(ref command) => {
+                matching_engine.process_batch_modify(command, account_id);
+            }
+            TradingCommand::CancelOrder(ref command) => {
+                matching_engine.process_cancel(command, account_id);
+            }
+            TradingCommand::CancelOrders(ref command) => {
+                matching_engine.process_batch_cancel(command, account_id);
+            }
+            TradingCommand::CancelAllOrders(ref command) => {
+                matching_engine.process_cancel_all(command, account_id);
+            }
+            _ => {}
+        });
+
+        match processed {
+            Ok(true) => {}
+            Ok(false) => panic!("Matching engine not found for instrument {instrument_id}"),
+            Err(e) => {
+                self.fail_retired_routing(&e);
+                return;
+            }
         }
 
         self.drain_oto_commands();
@@ -2177,10 +2705,17 @@ impl SimulatedExchange {
 
         for order in &mut orders {
             let order_instrument_id = order.instrument_id();
-            if let Some(matching_engine) = self.matching_engines.get_mut(&order_instrument_id) {
+            match self.with_matching_engine(order_instrument_id, |matching_engine| {
                 matching_engine.process_order(order, account_id);
-            } else {
-                panic!("Matching engine not found for instrument {order_instrument_id}");
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    panic!("Matching engine not found for instrument {order_instrument_id}")
+                }
+                Err(e) => {
+                    self.fail_retired_routing(&e);
+                    return;
+                }
             }
         }
     }
@@ -2188,10 +2723,19 @@ impl SimulatedExchange {
     fn drain_oto_commands(&mut self) {
         while let Some(command) = self.matching_orders.pop_command() {
             let instrument_id = command.instrument_id();
-            if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
+            match self.with_matching_engine(instrument_id, |engine| {
                 engine.process_oto_command(&command);
-            } else {
-                log::error!("Cannot process OTO action: no matching engine for {instrument_id}");
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    log::error!(
+                        "Cannot process OTO action: no matching engine for {instrument_id}"
+                    );
+                }
+                Err(e) => {
+                    self.fail_retired_routing(&e);
+                    return;
+                }
             }
 
             if let OtoCommand::Release {
@@ -2200,9 +2744,11 @@ impl SimulatedExchange {
                 parent_instrument_id,
                 ..
             } = command
-                && let Some(engine) = self.matching_engines.get_mut(&parent_instrument_id)
+                && let Err(e) = self.with_matching_engine(parent_instrument_id, |engine| {
+                    engine.process_oto_resize(parent_order_id, quantity);
+                })
             {
-                engine.process_oto_resize(parent_order_id, quantity);
+                self.fail_retired_routing(&e);
             }
         }
     }
@@ -2949,24 +3495,63 @@ fn liquidation_bar_types(cache: &Cache) -> AHashMap<InstrumentId, Vec<BarType>> 
 // timestamps, so every field (including free-form `info`) takes part, and a serialization
 // failure compares as changed so a different definition is never accepted.
 fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
-    fn normalized(instrument: &InstrumentAny) -> Option<serde_json::Value> {
-        let mut value = serde_json::to_value(instrument).ok()?;
-
-        if let Some(definition) = value
-            .as_object_mut()
-            .and_then(|obj| obj.values_mut().next())
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            definition.remove("ts_event");
-            definition.remove("ts_init");
-        }
-
-        Some(value)
-    }
-
-    match (normalized(a), normalized(b)) {
+    match (normalized_definition(a), normalized_definition(b)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
+    }
+}
+
+// Fingerprints the form `instrument_definitions_match` compares, canonicalized so that two
+// definitions fingerprint alike exactly when they match, so a retired instrument recognizes
+// its definition without keeping it
+fn definition_fingerprint(instrument: &InstrumentAny) -> Option<DefinitionFingerprint> {
+    let definition =
+        serde_json::to_vec(&canonical_value(normalized_definition(instrument)?)).ok()?;
+    let hash = blake3::hash(&definition);
+    let mut fingerprint = DefinitionFingerprint::default();
+    let len = fingerprint.len();
+    fingerprint.copy_from_slice(&hash.as_bytes()[..len]);
+    Some(fingerprint)
+}
+
+fn normalized_definition(instrument: &InstrumentAny) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(instrument).ok()?;
+
+    if let Some(definition) = value
+        .as_object_mut()
+        .and_then(|obj| obj.values_mut().next())
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        definition.remove("ts_event");
+        definition.remove("ts_init");
+    }
+
+    Some(value)
+}
+
+// Orders object keys and writes `-0.0` as `0.0`, so two values serialize alike exactly when
+// they compare equal: equality ignores key order, which serialization keeps when `serde_json`
+// preserves order, and compares `-0.0` equal to `0.0`. Other numbers compare equal only in the
+// same representation, which serializes alike
+fn canonical_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut entries: Vec<_> = object.into_iter().collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, canonical_value(value)))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(canonical_value).collect())
+        }
+        serde_json::Value::Number(number) if number.is_f64() && number.as_f64() == Some(0.0) => {
+            serde_json::Value::from(0.0)
+        }
+        value => value,
     }
 }
 
@@ -2980,13 +3565,21 @@ mod tests {
     };
     use nautilus_model::{
         accounts::MarginAccount,
-        data::BarSpecification,
-        enums::{AccountType, BarAggregation, BookType, OrderSide, OrderType},
+        data::{BarSpecification, BookOrder},
+        enums::{
+            AccountType, BarAggregation, BookAction, BookType, ContingencyType, OrderSide,
+            OrderType,
+        },
         events::{AccountState, account::stubs::margin_account_state},
-        identifiers::{ClientOrderId, StrategyId, TradeId, TraderId},
+        identifiers::{
+            ClientOrderId, StrategyId, TradeId, TraderId, VenueOrderId, new_generic_spread_id,
+        },
         instruments::{
             CurrencyPair, InstrumentAny,
-            stubs::{audusd_sim, futures_contract_es, gbpusd_sim, option_contract_appl},
+            stubs::{
+                audusd_sim, binary_option, futures_contract_es, gbpusd_sim, option_contract_appl,
+                option_spread,
+            },
         },
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
         stubs::TestDefault,
@@ -3894,6 +4487,376 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&exchange.instruments[&audusd_sim.id]).unwrap(),
             serde_json::to_value(InstrumentAny::CurrencyPair(audusd_sim)).unwrap()
+        );
+    }
+
+    fn retiring_option(symbol: &str, margin_init: Decimal, ts: u64) -> InstrumentAny {
+        let mut option = option_contract_appl();
+        option.id = InstrumentId::from(symbol);
+        option.margin_init = margin_init;
+        option.ts_event = ts.into();
+        option.ts_init = ts.into();
+        InstrumentAny::OptionContract(option)
+    }
+
+    #[rstest]
+    fn test_retired_instrument_keeps_no_definition_unless_redefined() {
+        let mut exchange = setup_exchange(Dispatch::Queued);
+        exchange.retire_expired_instruments = true;
+        let [kept, replayed, redefined] =
+            ["KEPT.SIM", "REPLAYED.SIM", "REDEFINED.SIM"].map(|symbol| {
+                let option = retiring_option(symbol, dec!(0), 0);
+                exchange.add_instrument(option.clone()).unwrap();
+                exchange
+                    .cache
+                    .borrow_mut()
+                    .add_instrument(option.clone())
+                    .unwrap();
+                option
+            });
+        exchange
+            .update_instrument(&retiring_option("REPLAYED.SIM", dec!(0), 1))
+            .unwrap();
+        exchange
+            .update_instrument(&retiring_option("REDEFINED.SIM", dec!(1), 1))
+            .unwrap();
+        let ts_expired = kept.expiration_ns().unwrap();
+        exchange.set_clock_time(ts_expired);
+
+        // Physical delivery can still open positions at the expiration time
+        exchange.process_instrument_expirations(ts_expired);
+        assert_eq!(exchange.retired_instrument_count(), 0);
+
+        let ts_after = UnixNanos::from(ts_expired.as_u64() + 1);
+        exchange.set_clock_time(ts_after);
+        exchange.process_instrument_expirations(ts_after);
+
+        let initial_margin = |exchange: &SimulatedExchange, instrument: &InstrumentAny| {
+            exchange.retired_instruments[&instrument.id()]
+                .initial_instrument
+                .as_deref()
+                .map(Instrument::margin_init)
+        };
+        assert_eq!(exchange.retired_instrument_count(), 3);
+        assert!(exchange.matching_engines.is_empty());
+        assert!(exchange.instruments.is_empty());
+        assert!(exchange.initial_instruments.is_empty());
+        assert_eq!(initial_margin(&exchange, &kept), None);
+        assert_eq!(initial_margin(&exchange, &replayed), None);
+        assert_eq!(initial_margin(&exchange, &redefined), Some(dec!(0)));
+
+        // A replay after retirement keeps the initial definition once the replay changes it
+        exchange
+            .update_instrument(&retiring_option("KEPT.SIM", dec!(0), 2))
+            .unwrap();
+        assert_eq!(initial_margin(&exchange, &kept), None);
+        for margin_init in [dec!(1), dec!(2)] {
+            exchange
+                .update_instrument(&retiring_option("KEPT.SIM", margin_init, 3))
+                .unwrap();
+            assert_eq!(initial_margin(&exchange, &kept), Some(dec!(0)));
+        }
+        let cached_margin = exchange
+            .cache
+            .borrow()
+            .instrument(&kept.id())
+            .map(Instrument::margin_init);
+        assert_eq!(cached_margin, Some(dec!(2)));
+        // A retired instrument stays registered with the definition it was last replayed with
+        assert!(
+            exchange
+                .is_instrument_registered(&retiring_option("KEPT.SIM", dec!(2), 4))
+                .unwrap()
+        );
+        let InstrumentAny::OptionContract(mut moved) = kept else {
+            unreachable!()
+        };
+        moved.expiration_ns = UnixNanos::from(moved.expiration_ns.as_u64() + 1);
+        assert_eq!(
+            exchange
+                .update_instrument(&InstrumentAny::OptionContract(moved))
+                .unwrap_err()
+                .to_string(),
+            "Cannot change expiration for instrument KEPT.SIM during replay"
+        );
+
+        // A definition changed in the cache without replay fails closed where it is needed
+        exchange
+            .cache
+            .borrow_mut()
+            .add_instrument(retiring_option("REPLAYED.SIM", dec!(5), 5))
+            .unwrap();
+        assert_eq!(
+            exchange
+                .update_instrument(&retiring_option("REPLAYED.SIM", dec!(6), 6))
+                .unwrap_err()
+                .to_string(),
+            "Retired instrument REPLAYED.SIM has a different definition in the cache"
+        );
+        assert_eq!(
+            format!("{:#}", exchange.reset().unwrap_err()),
+            "Cannot rebuild retired instrument engines: Retired instrument REPLAYED.SIM has a different definition in the cache"
+        );
+        assert_eq!(exchange.retired_instrument_count(), 3);
+    }
+
+    #[rstest]
+    fn test_retire_instrument_retires_an_instrument_purged_from_the_cache() {
+        // A caller that purges expired instruments from the cache still bounds the exchange
+        let mut exchange = setup_exchange(Dispatch::Queued);
+        let option = retiring_option("PURGED.SIM", dec!(0), 0);
+        let instrument_id = option.id();
+        exchange.add_instrument(option.clone()).unwrap();
+        assert!(exchange.cache.borrow().instrument(&instrument_id).is_none());
+        let ts_expired = option.expiration_ns().unwrap();
+        exchange.process_instrument_expirations(ts_expired);
+        exchange.set_clock_time(UnixNanos::from(ts_expired.as_u64() + 1));
+
+        exchange.retire_instrument(instrument_id).unwrap();
+
+        assert!(!exchange.matching_engines.contains_key(&instrument_id));
+        assert_eq!(exchange.retired_instrument_count(), 1);
+    }
+
+    #[rstest]
+    fn test_retire_instrument_refuses_unsafe_instrument() {
+        let mut exchange = setup_exchange(Dispatch::Queued);
+        let option = retiring_option("TEST.SIM", dec!(0), 0);
+        let instrument_id = option.id();
+        exchange.add_instrument(option.clone()).unwrap();
+        let reason = |exchange: &mut SimulatedExchange, instrument_id| {
+            exchange
+                .retire_instrument(instrument_id)
+                .unwrap_err()
+                .to_string()
+        };
+
+        assert_eq!(
+            reason(&mut exchange, InstrumentId::from("OTHER.SIM")),
+            "Cannot retire OTHER.SIM: no matching engine"
+        );
+        assert_eq!(
+            reason(&mut exchange, instrument_id),
+            "Cannot retire TEST.SIM: expiration has not been processed"
+        );
+
+        let ts_expired = option.expiration_ns().unwrap();
+        exchange.process_instrument_expirations(ts_expired);
+        exchange.set_clock_time(ts_expired);
+        assert_eq!(
+            reason(&mut exchange, instrument_id),
+            "Cannot retire TEST.SIM: expiration time has not passed"
+        );
+
+        exchange.set_clock_time(UnixNanos::from(ts_expired.as_u64() + 1));
+        exchange
+            .message_queue
+            .push_back(TradingCommand::QueryOrder(QueryOrder::new(
+                TraderId::test_default(),
+                None,
+                StrategyId::test_default(),
+                instrument_id,
+                ClientOrderId::from("O-001"),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            )));
+        assert_eq!(
+            reason(&mut exchange, instrument_id),
+            "Cannot retire TEST.SIM: commands are queued or inflight"
+        );
+
+        exchange.message_queue.clear();
+        exchange
+            .cache
+            .borrow_mut()
+            .add_instrument(retiring_option("TEST.SIM", dec!(1), 0))
+            .unwrap();
+        assert_eq!(
+            reason(&mut exchange, instrument_id),
+            "Cannot retire TEST.SIM: the cache holds a different definition"
+        );
+
+        exchange.cache.borrow_mut().purge_instrument(instrument_id);
+        exchange.cache.borrow_mut().add_instrument(option).unwrap();
+        let child_id = ClientOrderId::from("O-CHILD");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from("O-RETIRE"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1"))
+            .price(Price::from("1.00"))
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![child_id])
+            .build();
+        exchange
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        assert_eq!(
+            reason(&mut exchange, instrument_id),
+            "Cannot retire TEST.SIM: orders are not closed"
+        );
+
+        // A closed parent with an open child in another instrument
+        let child = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("CHILD.SIM"))
+            .client_order_id(child_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("1"))
+            .price(Price::from("1.00"))
+            .parent_order_id(order.client_order_id())
+            .build();
+        exchange
+            .cache
+            .borrow_mut()
+            .add_order(child, None, None, false)
+            .unwrap();
+        let account_id = AccountId::test_default();
+        for event in [
+            TestOrderEventStubs::submitted(&order, account_id),
+            TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-1")),
+            TestOrderEventStubs::canceled(&order, account_id, Some(VenueOrderId::from("V-1"))),
+        ] {
+            exchange.cache.borrow_mut().update_order(&event).unwrap();
+        }
+        assert_eq!(
+            reason(&mut exchange, instrument_id),
+            "Cannot retire TEST.SIM: orders linked to its orders are open"
+        );
+
+        assert!(exchange.matching_engines.contains_key(&instrument_id));
+        assert_eq!(exchange.retired_instrument_count(), 0);
+    }
+
+    #[rstest]
+    fn test_retire_instrument_refuses_excluded_instruments() {
+        let mut exchange = setup_exchange(Dispatch::Queued);
+        let mut binary = binary_option();
+        binary.id = InstrumentId::from("BINARY.SIM");
+        let mut futures_style = option_contract_appl();
+        futures_style.id = InstrumentId::from("FUTURES-STYLE.SIM");
+        futures_style.premium_style = Some(OptionPremiumStyle::FuturesStyle);
+
+        for (instrument, reason) in [
+            (
+                InstrumentAny::BinaryOption(binary),
+                "Cannot retire BINARY.SIM: binary options settle on resolution",
+            ),
+            (
+                InstrumentAny::OptionContract(futures_style),
+                "Cannot retire FUTURES-STYLE.SIM: futures-style options clear variation after expiry",
+            ),
+        ] {
+            exchange.add_instrument(instrument.clone()).unwrap();
+            assert_eq!(
+                exchange
+                    .retire_instrument(instrument.id())
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+        }
+
+        // A spread fill opens a position in each leg, expired or not
+        let leg = retiring_option("LEG.SIM", dec!(0), 0);
+        let other_leg = retiring_option("OTHER-LEG.SIM", dec!(0), 0);
+        let mut spread = option_spread();
+        spread.id = new_generic_spread_id(&[(leg.id(), 1), (other_leg.id(), -1)]).unwrap();
+        for instrument in [leg.clone(), other_leg, InstrumentAny::OptionSpread(spread)] {
+            exchange.add_instrument(instrument.clone()).unwrap();
+            exchange
+                .cache
+                .borrow_mut()
+                .add_instrument(instrument)
+                .unwrap();
+        }
+        let ts_expired = leg.expiration_ns().unwrap();
+        exchange.process_instrument_expirations(ts_expired);
+        exchange.set_clock_time(UnixNanos::from(ts_expired.as_u64() + 1));
+        assert_eq!(
+            exchange
+                .retire_instrument(leg.id())
+                .unwrap_err()
+                .to_string(),
+            "Cannot retire LEG.SIM: a spread on the venue has it as a leg"
+        );
+    }
+
+    #[rstest]
+    fn test_definition_fingerprint_agrees_with_definition_equality() {
+        let with_info = |entries: Vec<(&str, serde_json::Value)>| {
+            let mut option = option_contract_appl();
+            option.info = Some(nautilus_core::Params::new(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value))
+                    .collect(),
+            ));
+            InstrumentAny::OptionContract(option)
+        };
+        let definition = with_info(vec![
+            ("a", serde_json::json!(1)),
+            ("b", serde_json::json!({"x": -0.0, "y": 2.5})),
+        ]);
+        let reordered = with_info(vec![
+            ("b", serde_json::json!({"y": 2.5, "x": 0.0})),
+            ("a", serde_json::json!(1)),
+        ]);
+        let different = with_info(vec![
+            ("a", serde_json::json!(1)),
+            ("b", serde_json::json!({"x": 0.0, "y": 2.6})),
+        ]);
+
+        // Key order and the sign of zero do not change a definition
+        assert!(instrument_definitions_match(&definition, &reordered));
+        assert_eq!(
+            definition_fingerprint(&definition),
+            definition_fingerprint(&reordered)
+        );
+        assert!(!instrument_definitions_match(&definition, &different));
+        assert_ne!(
+            definition_fingerprint(&definition),
+            definition_fingerprint(&different)
+        );
+    }
+
+    // Documented difference: a retired instrument's data is not validated by an expired engine
+    #[rstest]
+    fn test_retired_instrument_market_data_is_dropped_unvalidated(
+        #[values(false, true)] retire: bool,
+    ) {
+        let mut exchange = setup_exchange(Dispatch::Queued);
+        let option = retiring_option("TEST.SIM", dec!(0), 0);
+        exchange.add_instrument(option.clone()).unwrap();
+        exchange
+            .cache
+            .borrow_mut()
+            .add_instrument(option.clone())
+            .unwrap();
+        let ts_expired = option.expiration_ns().unwrap();
+        exchange.process_instrument_expirations(ts_expired);
+        exchange.set_clock_time(UnixNanos::from(ts_expired.as_u64() + 1));
+        if retire {
+            exchange.retire_instrument(option.id()).unwrap();
+        }
+
+        let wrong_precision = OrderBookDelta::new(
+            option.id(),
+            BookAction::Add,
+            BookOrder::new(OrderSide::Buy, Price::from("1.000"), Quantity::from(1), 1),
+            0,
+            0,
+            ts_expired,
+            ts_expired,
+        );
+
+        assert_eq!(
+            exchange.process_order_book_delta(wrong_precision).is_ok(),
+            retire
         );
     }
 

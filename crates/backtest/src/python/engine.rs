@@ -133,6 +133,22 @@ impl PyBacktestEngine {
     /// - `liquidation_cancel_open_orders` (bool, default `True`): if open resting
     ///   orders for the venue should be cancelled before synthetic close-out fills
     ///   are emitted for open positions.
+    ///
+    /// # Instrument retirement
+    ///
+    /// - `retire_expired_instruments` (bool, default `False`): if instruments should be
+    ///   retired from the exchange once their expiration has passed and nothing remains open
+    ///   for them, so exchange memory holds the live matching engines plus a small entry per
+    ///   retired instrument. Order, fill, position and account events are unchanged, with
+    ///   these exceptions. Book and engine queries and simulation modules see a retired
+    ///   instrument as absent, and its market data is dropped without validation. Adding the
+    ///   same definition again is a no-op and a different one is an error; a replayed
+    ///   redefinition is applied to the cache. Commands for it, a changed redefinition, and
+    ///   `reset`, which rebuilds every retired engine for the next run, read its cached
+    ///   definition, unless replay has already changed it, and fail if it was purged or
+    ///   changed outside replay; a failed command halts the venue until reset. A spread with
+    ///   a retired leg cannot be added; its market data is dropped, and trading it fails with
+    ///   an error naming it.
     #[pyo3(
         name = "add_venue",
         signature = (
@@ -171,6 +187,7 @@ impl PyBacktestEngine {
             liquidation_trigger_ratio = None,
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+            retire_expired_instruments = false,
         )
     )]
     #[expect(
@@ -215,6 +232,7 @@ impl PyBacktestEngine {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        retire_expired_instruments: bool,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> =
             leverages.map_or_default(|m| m.into_iter().collect());
@@ -289,6 +307,7 @@ impl PyBacktestEngine {
             .liquidation_enabled(liquidation_enabled)
             .liquidation_trigger_ratio(liquidation_trigger_ratio.unwrap_or(1.0))
             .liquidation_cancel_open_orders(liquidation_cancel_open_orders)
+            .retire_expired_instruments(retire_expired_instruments)
             .build_simulated(starting_balances, models, modules, use_message_queue)
             .map_err(config_error_to_pyvalue_err)?;
 
@@ -339,6 +358,21 @@ impl PyBacktestEngine {
         let instrument_any = pyobject_to_instrument_any(py, instrument)?;
         self.0
             .add_instrument(&instrument_any)
+            .map_err(to_pyruntime_err)
+    }
+
+    /// Retires an expired instrument from its venue's simulated exchange.
+    ///
+    /// The instrument must be past its expiration time with its expiration processed, and
+    /// nothing may remain open for it at the venue. Retiring a retired instrument is a no-op.
+    /// The cache is left untouched. Commands for the instrument, a changed redefinition, and
+    /// `reset` read the cached definition, unless replay has already changed it, and fail if
+    /// it was purged or changed outside replay; a position opened through such an edit is not
+    /// detected. To recover, add the same definition to the cache directly and reset.
+    #[pyo3(name = "retire_instrument")]
+    fn py_retire_instrument(&mut self, instrument_id: InstrumentId) -> PyResult<()> {
+        self.0
+            .retire_instrument(instrument_id)
             .map_err(to_pyruntime_err)
     }
 
@@ -1911,6 +1945,7 @@ mod model_tests {
                     None,
                     true,
                     OrderPriorityResetPolicy::PriceChange,
+                    false,
                 )
                 .unwrap();
 

@@ -9,6 +9,7 @@ Released on TBD (UTC).
 - Added explicit underlying instrument resolution to `GreeksCalculator`
 - Added `ExerciseStyle` and optional `exercise_style` to `OptionContract` and `CryptoOption`
 - Added `OptionPremiumStyle` and futures-style option variation in backtests
+- Added opt-in `retire_expired_instruments` backtest venue option and `BacktestEngine.retire_instrument`, dropping matching engines of expired instruments
 - Added complete balance snapshot support for `AccountState`, zeroing balances a full snapshot omits
 - Added mark price, last trade, and bar close fallbacks for unrealized PnL without quotes (#5535), thanks @viliamgonda
 - Added `ParquetDataCatalog::builder()` to open catalogs with named, optional settings
