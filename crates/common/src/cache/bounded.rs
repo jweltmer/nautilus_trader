@@ -90,10 +90,19 @@ impl<T> BoundedVecDeque<T> {
     ///
     /// Panics if `index` is greater than the number of elements.
     pub(super) fn insert(&mut self, index: usize, item: T) {
-        self.inner.insert(index, item);
-        if self.inner.len() > self.capacity {
+        let len = self.inner.len();
+        assert!(index <= len, "index out of bounds");
+
+        if len >= self.capacity {
+            // A full deque evicts the oldest item, which is the new item at the back
+            if index == len {
+                return;
+            }
+
             self.inner.pop_back();
         }
+
+        self.inner.insert(index, item);
     }
 
     /// Returns the number of elements.
@@ -303,6 +312,35 @@ mod tests {
         let items: Vec<_> = deque.iter().copied().collect();
         assert_eq!(items, vec![30, 25, 20]);
         assert_eq!(deque.len(), 3);
+    }
+
+    #[rstest]
+    fn test_insert_at_capacity_evicts_before_inserting() {
+        let mut deque = BoundedVecDeque::new(100);
+        for i in 0..100 {
+            deque.push_front(i * 10);
+        }
+        // front=[990, ..., 0]=back
+        let allocated = deque.inner.capacity();
+
+        deque.insert(50, 495);
+        deque.insert(100, 1);
+
+        let mut expected: Vec<_> = (1..100).rev().map(|i| i * 10).collect();
+        expected.insert(50, 495);
+        let items: Vec<_> = deque.iter().copied().collect();
+        assert_eq!(items, expected);
+        assert_eq!(deque.inner.capacity(), allocated);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "index out of bounds")]
+    fn test_insert_beyond_len_panics_at_capacity() {
+        let mut deque = BoundedVecDeque::new(2);
+        deque.push_front(1);
+        deque.push_front(2);
+
+        deque.insert(3, 0);
     }
 
     proptest! {
