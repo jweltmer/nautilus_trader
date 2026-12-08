@@ -1414,13 +1414,125 @@ fn test_glbx_outright_requires_multiplier(
     msg.unit_of_measure_qty = missing;
     let skipped = decode_instrument_def_msg(&msg, instrument_id, None, None).unwrap();
     let error = if class == b'F' {
-        decode_futures_contract(&msg, instrument_id, None).unwrap_err()
+        decode_futures_contract(&msg, instrument_id, None, None).unwrap_err()
     } else {
         decode_option_contract(&msg, instrument_id, None, None).unwrap_err()
     };
 
     assert_eq!(explicit.multiplier(), quantity(1));
     assert!(skipped.is_none());
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "GLBX {} {instrument_id} has no multiplier in `unit_of_measure_qty`",
+            if class == b'F' { "future" } else { "option" }
+        )
+    );
+}
+
+// An ES outright of the given class from a GLBX definition fixture
+fn glbx_es_definition(fixture: &str, class: u8) -> dbn::InstrumentDefMsg {
+    let path = test_data_path().join(format!("test_data.definition.{fixture}.dbn.zst"));
+    let mut stream = Decoder::from_zstd_file(path)
+        .unwrap()
+        .decode_stream::<dbn::InstrumentDefMsg>();
+    let msg = loop {
+        let msg = stream.next().unwrap().unwrap();
+        if msg.instrument_class as u8 == class {
+            break msg.clone();
+        }
+    };
+    assert_eq!(msg.asset().unwrap(), "ES");
+    msg
+}
+
+fn multiplier_config(
+    dataset: dbn::Dataset,
+    product: &str,
+    multiplier: u64,
+) -> DatabentoDecodeConfig {
+    let mut config = DatabentoDecodeConfig::default();
+    config.multiplier_overrides.insert(
+        dataset,
+        ahash::AHashMap::from([(Ustr::from(product), quantity(multiplier))]),
+    );
+    config
+}
+
+#[rstest]
+#[case("futures_contract", b'F', "ESU6.XCME")]
+#[case("option", b'C', "ESU6 C9600.XCME")]
+#[case("option", b'P', "ESU6 P6575.XCME")]
+fn test_glbx_multiplier_override_fills_a_missing_multiplier(
+    #[case] fixture: &str,
+    #[case] class: u8,
+    #[case] instrument_id: InstrumentId,
+    #[values(0, dbn::UNDEF_PRICE)] missing: i64,
+) {
+    let mut msg = glbx_es_definition(fixture, class);
+    msg.unit_of_measure_qty = missing;
+    let config = multiplier_config(dbn::Dataset::GlbxMdp3, "ES", 50);
+
+    let decoded = decode_instrument_def_msg(&msg, instrument_id, None, Some(&config))
+        .unwrap()
+        .unwrap();
+    let typed = if class == b'F' {
+        decode_futures_contract(&msg, instrument_id, None, Some(&config))
+            .unwrap()
+            .multiplier
+    } else {
+        decode_option_contract(&msg, instrument_id, None, Some(&config))
+            .unwrap()
+            .multiplier
+    };
+
+    assert_eq!(decoded.multiplier(), quantity(50));
+    assert_eq!(typed, quantity(50));
+}
+
+#[rstest]
+#[case("futures_contract", b'F', "ESU6.XCME")]
+#[case("option", b'C', "ESU6 C9600.XCME")]
+fn test_glbx_multiplier_override_never_replaces_a_carried_multiplier(
+    #[case] fixture: &str,
+    #[case] class: u8,
+    #[case] instrument_id: InstrumentId,
+) {
+    let mut msg = glbx_es_definition(fixture, class);
+    msg.unit_of_measure_qty = 50_000_000_000;
+    let config = multiplier_config(dbn::Dataset::GlbxMdp3, "ES", 25);
+
+    let decoded = decode_instrument_def_msg(&msg, instrument_id, None, Some(&config))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(decoded.multiplier(), quantity(50));
+}
+
+#[rstest]
+#[case("futures_contract", b'F', "ESU6.XCME", dbn::Dataset::GlbxMdp3, "ZZ")]
+#[case("option", b'C', "ESU6 C9600.XCME", dbn::Dataset::GlbxMdp3, "ZZ")]
+#[case("futures_contract", b'F', "ESU6.XCME", dbn::Dataset::OpraPillar, "ES")]
+#[case("option", b'C', "ESU6 C9600.XCME", dbn::Dataset::OpraPillar, "ES")]
+fn test_glbx_missing_multiplier_without_a_matching_override_is_skipped(
+    #[case] fixture: &str,
+    #[case] class: u8,
+    #[case] instrument_id: InstrumentId,
+    #[case] dataset: dbn::Dataset,
+    #[case] product: &str,
+) {
+    let mut msg = glbx_es_definition(fixture, class);
+    msg.unit_of_measure_qty = 0;
+    let config = multiplier_config(dataset, product, 50);
+
+    let decoded = decode_instrument_def_msg(&msg, instrument_id, None, Some(&config)).unwrap();
+    let error = if class == b'F' {
+        decode_futures_contract(&msg, instrument_id, None, Some(&config)).unwrap_err()
+    } else {
+        decode_option_contract(&msg, instrument_id, None, Some(&config)).unwrap_err()
+    };
+
+    assert!(decoded.is_none());
     assert_eq!(
         error.to_string(),
         format!(

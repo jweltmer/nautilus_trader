@@ -331,7 +331,7 @@ impl DatabentoHistoricalClient {
         let mut futures_symbols = Vec::new();
 
         while let Some(msg) = decoder.decode_record::<dbn::InstrumentDefMsg>().await? {
-            if skip_glbx_outright_without_multiplier(msg) {
+            if skip_glbx_outright_without_multiplier(msg, None) {
                 continue;
             }
 
