@@ -280,7 +280,7 @@ impl DatabentoDataLoader {
                 }
 
                 let rec = dbn_stream.get()?;
-                if skip_glbx_outright_without_multiplier(rec) {
+                if skip_glbx_outright_without_multiplier(rec, decode_config) {
                     continue;
                 }
 
@@ -1754,6 +1754,44 @@ mod tests {
         assert_eq!(instruments.len(), 1);
         assert_eq!(instruments[0].id(), InstrumentId::from("ESU26.XCME"));
         assert_eq!(instruments[0].multiplier(), Quantity::from(50));
+    }
+
+    #[rstest]
+    #[case("ES", vec![Quantity::from(25)])]
+    #[case("NQ", vec![])]
+    fn test_loader_applies_glbx_multiplier_override_by_product(
+        mut loader_without_seed: DatabentoDataLoader,
+        #[case] product: &str,
+        #[case] expected: Vec<Quantity>,
+    ) {
+        let path = test_data_path().join("test_data.definition.futures_contract.dbn.zst");
+        let mut decoder = Decoder::from_zstd_file(path).unwrap();
+        let metadata = decoder.metadata().clone();
+        let mut missing_multiplier = decoder
+            .decode_record::<InstrumentDefMsg>()
+            .unwrap()
+            .unwrap()
+            .clone();
+        missing_multiplier.unit_of_measure_qty = dbn::UNDEF_PRICE;
+        let mut replay = tempfile::NamedTempFile::new().unwrap();
+
+        {
+            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut replay, &metadata).unwrap();
+            encoder.encode_record(&missing_multiplier).unwrap();
+            encoder.flush().unwrap();
+        }
+
+        let mut config = DatabentoDecodeConfig::default();
+        config.multiplier_overrides.insert(
+            dbn::Dataset::GlbxMdp3,
+            ahash::AHashMap::from([(Ustr::from(product), Quantity::from(25))]),
+        );
+        let instruments = loader_without_seed
+            .load_instruments(replay.path(), true, false, Some(&config))
+            .unwrap();
+        let multipliers: Vec<Quantity> = instruments.iter().map(|i| i.multiplier()).collect();
+
+        assert_eq!(multipliers, expected);
     }
 
     #[rstest]
