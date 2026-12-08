@@ -130,7 +130,8 @@ For `GLBX.MDP3`, the adapter skips outright futures and options with a zero or u
 cannot supply the exchange venue, contract year, or price precision. Pass `price_precision` when requesting or
 subscribing to market data for these symbols where supported. The historical client and DBN loader also support
 `set_price_precision` for per-symbol overrides. When loading a single-instrument DBN file, you can also pass its
-`instrument_id`. See [Price precision](#price-precision).
+`instrument_id`. See [Price precision](#price-precision). To load the definitions themselves from a DBN
+file, supply their multipliers. See [Contract multiplier overrides](#contract-multiplier-overrides).
 
 Statistics messages with `stat_type` values outside the modeled range (1-20) are
 also skipped with a warning. This includes the venue-specific values
@@ -715,6 +716,31 @@ built-in correction rule can be tuned, and `OPRA.PILLAR` is the only such datase
 dataset such as `GLBX.MDP3` raises a `ValueError`. The correction keys on the option's underlying, so it
 cannot distinguish series that share an underlying but settle at different times (for example AM-settled SPX
 versus PM-settled SPXW). Set the time that matches the contracts you are loading.
+
+### Contract multiplier overrides
+
+Some `GLBX.MDP3` definitions omit the contract multiplier (`unit_of_measure_qty` is zero or undefined),
+mostly in older history. By default the loader skips these outright futures and options. To load them, pass
+`multiplier_overrides`. It maps a dataset to a mapping of product code (the definition's `asset`, such as
+`ES`) to multiplier:
+
+```python
+loader.load_instruments(
+    filepath=path,
+    use_exchange_as_venue=False,
+    multiplier_overrides={
+        "GLBX.MDP3": {"ES": "50", "6E": "125000"},
+    },
+)
+```
+
+The key is the definition's own `asset`, which can differ between a future and its options, or between
+an option product and its weeklies: give each product that needs one its own entry. The value is in the
+units of `unit_of_measure_qty`, so an option's override is the multiplier of its underlying future.
+An override applies only to an outright future or option without a multiplier, and never replaces one
+the definition carries. A product without an override is still skipped. Only the DBN loader accepts
+overrides, and only for `GLBX.MDP3`; another dataset, an empty or padded product code, or a multiplier
+that is not positive raises a `ValueError`.
 
 ### Price precision
 

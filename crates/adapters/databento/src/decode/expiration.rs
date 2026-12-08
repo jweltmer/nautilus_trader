@@ -22,7 +22,8 @@
 //! session begins. [`DatabentoDecodeConfig`] holds per-dataset [`OptionExpirationRule`]s, keyed by
 //! [`dbn::Dataset`], that reinterpret such midnight-UTC expirations at a configured exchange-local
 //! wall-clock time. Datasets without a rule, and any expiration already carrying an intraday time,
-//! are left untouched.
+//! are left untouched. The configuration also carries per-product multiplier overrides for
+//! definitions that omit their multiplier.
 
 use std::sync::LazyLock;
 
@@ -36,6 +37,7 @@ use nautilus_core::{
     UnixNanos,
     datetime::{NANOSECONDS_IN_DAY, get_timezone},
 };
+use nautilus_model::types::Quantity;
 use ustr::Ustr;
 
 // Built-in defaults applied when a caller does not supply a `DatabentoDecodeConfig`
@@ -87,13 +89,20 @@ impl OptionExpirationRule {
 pub struct DatabentoDecodeConfig {
     /// Per-dataset option expiration correction rules.
     pub option_expiration: AHashMap<dbn::Dataset, OptionExpirationRule>,
+    /// Per-dataset contract multipliers keyed by product (`asset`), applied only to a definition
+    /// that omits its multiplier. GLBX outright futures and options are the only definitions that
+    /// consult it.
+    pub multiplier_overrides: AHashMap<dbn::Dataset, AHashMap<Ustr, Quantity>>,
 }
 
 impl Default for DatabentoDecodeConfig {
     fn default() -> Self {
         let mut option_expiration = AHashMap::new();
         option_expiration.insert(dbn::Dataset::OpraPillar, OptionExpirationRule::opra());
-        Self { option_expiration }
+        Self {
+            option_expiration,
+            multiplier_overrides: AHashMap::new(),
+        }
     }
 }
 
@@ -252,6 +261,7 @@ mod tests {
         // A custom config that omits a rule for OPRA disables the correction for that dataset.
         let config = DatabentoDecodeConfig {
             option_expiration: ahash::AHashMap::new(),
+            ..Default::default()
         };
         let result = corrected_option_expiration(
             UnixNanos::from(EDT_MIDNIGHT_UTC),

@@ -47,14 +47,15 @@ use crate::symbology::resolve_futures_instrument_id;
 ///
 /// Returns `Ok(None)` for instrument classes with no Nautilus equivalent (`'I'` Index,
 /// `'B'` Bond, or any future class), FX spots that cannot be mapped to known currencies,
-/// and GLBX outright futures and options with a zero or undefined `unit_of_measure_qty`.
+/// and GLBX outright futures and options with a zero or undefined `unit_of_measure_qty`
+/// and no multiplier override for their product.
 pub fn decode_instrument_def_msg(
     msg: &dbn::InstrumentDefMsg,
     instrument_id: InstrumentId,
     ts_init: Option<UnixNanos>,
     decode_config: Option<&DatabentoDecodeConfig>,
 ) -> anyhow::Result<Option<InstrumentAny>> {
-    if skip_glbx_outright_without_multiplier(msg) {
+    if skip_glbx_outright_without_multiplier(msg, decode_config) {
         return Ok(None);
     }
 
@@ -68,7 +69,7 @@ pub fn decode_instrument_def_msg(
             Ok(decode_currency_pair(msg, instrument_id, ts_init)?.map(InstrumentAny::CurrencyPair))
         }
         'F' => Ok(Some(InstrumentAny::FuturesContract(
-            decode_futures_contract(msg, instrument_id, ts_init)?,
+            decode_futures_contract(msg, instrument_id, ts_init, decode_config)?,
         ))),
         'S' => Ok(Some(InstrumentAny::FuturesSpread(decode_futures_spread(
             msg,
@@ -209,23 +210,24 @@ pub fn decode_equity(
 /// # Errors
 ///
 /// Returns an error if parsing or constructing `FuturesContract` fails or if a GLBX definition
-/// has a zero or undefined `unit_of_measure_qty`.
+/// has a zero or undefined `unit_of_measure_qty` and no multiplier override for its product.
 pub fn decode_futures_contract(
     msg: &dbn::InstrumentDefMsg,
     instrument_id: InstrumentId,
     ts_init: Option<UnixNanos>,
+    decode_config: Option<&DatabentoDecodeConfig>,
 ) -> anyhow::Result<FuturesContract> {
-    if glbx_multiplier_is_missing(msg) {
-        anyhow::bail!("GLBX future {instrument_id} has no multiplier in `unit_of_measure_qty`");
-    }
-
+    let multiplier =
+        match override_for_missing_glbx_multiplier(msg, decode_config, "future", instrument_id)? {
+            Some(multiplier) => multiplier,
+            None => decode_multiplier(msg.unit_of_measure_qty)?,
+        };
     let raw_symbol = Symbol::new_checked(msg.raw_symbol()?)?;
     let currency = parse_currency_or_usd_default(msg.currency());
     let exchange = Ustr::from(msg.exchange()?);
     let underlying = decode_underlying(msg.asset()?, &instrument_id.symbol);
     let (asset_class, _) = parse_cfi_iso10926(msg.cfi()?);
     let price_increment = decode_price_increment(msg.min_price_increment, currency.precision);
-    let multiplier = decode_multiplier(msg.unit_of_measure_qty)?;
     let lot_size = decode_lot_size(msg.min_lot_size_round_lot);
     let ts_event = UnixNanos::from(msg.ts_recv); // More accurate and reliable timestamp
     let ts_init = ts_init.unwrap_or(ts_event);
@@ -298,17 +300,15 @@ pub fn decode_futures_spread(
 /// # Errors
 ///
 /// Returns an error if parsing or constructing `OptionContract` fails or if a GLBX definition
-/// has a zero or undefined `unit_of_measure_qty`.
+/// has a zero or undefined `unit_of_measure_qty` and no multiplier override for its product.
 pub fn decode_option_contract(
     msg: &dbn::InstrumentDefMsg,
     instrument_id: InstrumentId,
     ts_init: Option<UnixNanos>,
     decode_config: Option<&DatabentoDecodeConfig>,
 ) -> anyhow::Result<OptionContract> {
-    if glbx_multiplier_is_missing(msg) {
-        anyhow::bail!("GLBX option {instrument_id} has no multiplier in `unit_of_measure_qty`");
-    }
-
+    let multiplier_override =
+        override_for_missing_glbx_multiplier(msg, decode_config, "option", instrument_id)?;
     let raw_symbol = Symbol::new_checked(msg.raw_symbol()?)?;
     let dataset = msg.hd.publisher().ok().map(|p| p.dataset());
     let quote_currency = match msg.currency()? {
@@ -366,8 +366,12 @@ pub fn decode_option_contract(
     };
 
     let price_increment = decode_price_increment(msg.min_price_increment, quote_currency.precision);
-    let multiplier =
-        decode_option_multiplier(dataset, msg.contract_multiplier, msg.unit_of_measure_qty)?;
+    let multiplier = match multiplier_override {
+        Some(multiplier) => multiplier,
+        None => {
+            decode_option_multiplier(dataset, msg.contract_multiplier, msg.unit_of_measure_qty)?
+        }
+    };
     let lot_size = decode_lot_size(msg.min_lot_size_round_lot);
     let expiration = corrected_option_expiration(
         decode_timestamp(msg.expiration, "expiration")?,
@@ -514,9 +518,13 @@ pub fn decode_option_spread(
         .build()?)
 }
 
-pub(crate) fn skip_glbx_outright_without_multiplier(msg: &dbn::InstrumentDefMsg) -> bool {
+pub(crate) fn skip_glbx_outright_without_multiplier(
+    msg: &dbn::InstrumentDefMsg,
+    decode_config: Option<&DatabentoDecodeConfig>,
+) -> bool {
     if matches!(msg.instrument_class.to_ne_bytes()[0], b'F' | b'C' | b'P')
         && glbx_multiplier_is_missing(msg)
+        && multiplier_override(msg, decode_config).is_none()
     {
         let raw_symbol = msg.raw_symbol().unwrap_or_default();
         let instrument_id = msg.hd.instrument_id;
@@ -527,6 +535,39 @@ pub(crate) fn skip_glbx_outright_without_multiplier(msg: &dbn::InstrumentDefMsg)
     }
 
     false
+}
+
+// The caller's multiplier for a GLBX definition that omits its own: `Ok(None)` when the
+// definition carries one, an error when neither does.
+fn override_for_missing_glbx_multiplier(
+    msg: &dbn::InstrumentDefMsg,
+    decode_config: Option<&DatabentoDecodeConfig>,
+    kind: &str,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<Option<Quantity>> {
+    if !glbx_multiplier_is_missing(msg) {
+        return Ok(None);
+    }
+
+    match multiplier_override(msg, decode_config) {
+        Some(multiplier) => Ok(Some(multiplier)),
+        None => {
+            anyhow::bail!("GLBX {kind} {instrument_id} has no multiplier in `unit_of_measure_qty`")
+        }
+    }
+}
+
+fn multiplier_override(
+    msg: &dbn::InstrumentDefMsg,
+    decode_config: Option<&DatabentoDecodeConfig>,
+) -> Option<Quantity> {
+    let dataset = msg.hd.publisher().ok()?.dataset();
+    let asset = msg.asset().ok()?;
+    decode_config?
+        .multiplier_overrides
+        .get(&dataset)?
+        .get(&Ustr::from(asset))
+        .copied()
 }
 
 fn glbx_multiplier_is_missing(msg: &dbn::InstrumentDefMsg) -> bool {

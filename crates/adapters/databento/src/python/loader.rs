@@ -24,6 +24,7 @@ use nautilus_model::{
     data::{Bar, InstrumentStatus, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick},
     identifiers::{InstrumentId, Symbol, Venue, futures::FuturesYearDigits},
     python::instruments::instrument_any_to_pyobject,
+    types::Quantity,
 };
 use pyo3::{prelude::*, types::PyList};
 use ustr::Ustr;
@@ -159,11 +160,14 @@ impl DatabentoDataLoader {
     /// When `skip_on_error` is true, instruments that fail to decode are logged
     /// as warnings and skipped. When false (default), any decode error is propagated.
     ///
+    /// `multiplier_overrides` maps a dataset to product (`asset`) multipliers, applied only to
+    /// a definition that omits its multiplier. Only `GLBX.MDP3` accepts them.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading instruments fails.
     #[pyo3(name = "load_instruments")]
-    #[pyo3(signature = (filepath, use_exchange_as_venue, skip_on_error=false, expiration_overrides=None))]
+    #[pyo3(signature = (filepath, use_exchange_as_venue, skip_on_error=false, expiration_overrides=None, multiplier_overrides=None))]
     fn py_load_instruments(
         &mut self,
         py: Python,
@@ -171,8 +175,9 @@ impl DatabentoDataLoader {
         use_exchange_as_venue: bool,
         skip_on_error: bool,
         expiration_overrides: Option<HashMap<String, HashMap<String, String>>>,
+        multiplier_overrides: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Py<PyAny>> {
-        let decode_config = build_decode_config(expiration_overrides)?;
+        let decode_config = build_decode_config(expiration_overrides, multiplier_overrides)?;
         let iter = self
             .load_instruments(
                 &filepath,
@@ -448,10 +453,55 @@ impl DatabentoDataLoader {
 // Returns `None` when no overrides are supplied, so the loader applies its built-in defaults
 fn build_decode_config(
     expiration_overrides: Option<HashMap<String, HashMap<String, String>>>,
+    multiplier_overrides: Option<HashMap<String, HashMap<String, String>>>,
 ) -> PyResult<Option<DatabentoDecodeConfig>> {
-    expiration_overrides
-        .map(|overrides| decode_config_from_overrides(overrides).map_err(to_pyvalue_err))
-        .transpose()
+    if expiration_overrides.is_none() && multiplier_overrides.is_none() {
+        return Ok(None);
+    }
+
+    let mut config = match expiration_overrides {
+        Some(overrides) => decode_config_from_overrides(overrides).map_err(to_pyvalue_err)?,
+        None => DatabentoDecodeConfig::default(),
+    };
+
+    if let Some(overrides) = multiplier_overrides {
+        apply_multiplier_overrides(&mut config, overrides).map_err(to_pyvalue_err)?;
+    }
+
+    Ok(Some(config))
+}
+
+// Applies a dataset -> (product -> multiplier) mapping. Only GLBX decodes a definition without a
+// multiplier differently, so other datasets are rejected rather than silently ignored.
+fn apply_multiplier_overrides(
+    config: &mut DatabentoDecodeConfig,
+    overrides: HashMap<String, HashMap<String, String>>,
+) -> Result<(), String> {
+    for (dataset_name, multipliers) in overrides {
+        let dataset = dataset_name
+            .parse::<dbn::Dataset>()
+            .map_err(|_| format!("Unknown dataset '{dataset_name}'"))?;
+        if dataset != dbn::Dataset::GlbxMdp3 {
+            return Err(format!(
+                "No multiplier overrides for dataset '{dataset_name}', only GLBX.MDP3"
+            ));
+        }
+
+        let products = config.multiplier_overrides.entry(dataset).or_default();
+        for (product, value) in multipliers {
+            if product.is_empty() || product.trim() != product {
+                return Err(format!("Invalid product '{product}'"));
+            }
+            let multiplier = value
+                .parse::<Quantity>()
+                .ok()
+                .filter(Quantity::is_positive)
+                .ok_or_else(|| format!("Invalid multiplier '{value}' for product '{product}'"))?;
+            products.insert(Ustr::from(&product), multiplier);
+        }
+    }
+
+    Ok(())
 }
 
 // Builds a decode config from a dataset -> (underlying -> wall-clock time) mapping. The reserved
@@ -496,10 +546,14 @@ mod tests {
 
     use databento::dbn;
     use jiff::civil::Time;
+    use nautilus_model::types::Quantity;
     use rstest::rstest;
     use ustr::Ustr;
 
-    use super::decode_config_from_overrides;
+    use super::{
+        DatabentoDecodeConfig, apply_multiplier_overrides, build_decode_config,
+        decode_config_from_overrides,
+    };
 
     fn overrides(
         dataset: &str,
@@ -560,5 +614,72 @@ mod tests {
         let err = decode_config_from_overrides(overrides("OPRA.PILLAR", &[("default", "nope")]))
             .unwrap_err();
         assert!(err.contains("Invalid expiration time"), "was: {err}");
+    }
+
+    #[rstest]
+    fn test_multiplier_overrides_keyed_by_glbx_product() {
+        let mut config = DatabentoDecodeConfig::default();
+        apply_multiplier_overrides(
+            &mut config,
+            overrides("GLBX.MDP3", &[("ES", "50"), ("OZN", "1000")]),
+        )
+        .unwrap();
+        let products = config
+            .multiplier_overrides
+            .get(&dbn::Dataset::GlbxMdp3)
+            .unwrap();
+
+        assert_eq!(products.len(), 2);
+        assert_eq!(
+            products.get(&Ustr::from("ES")).copied(),
+            Some(Quantity::from(50))
+        );
+        assert_eq!(
+            products.get(&Ustr::from("OZN")).copied(),
+            Some(Quantity::from(1000))
+        );
+    }
+
+    #[rstest]
+    #[case("OPRA.PILLAR", "50", "No multiplier overrides for dataset")]
+    #[case("NOT.ADATASET", "50", "Unknown dataset")]
+    #[case("GLBX.MDP3", "0", "Invalid multiplier '0'")]
+    #[case("GLBX.MDP3", "fifty", "Invalid multiplier 'fifty'")]
+    fn test_multiplier_overrides_reject_invalid_input(
+        #[case] dataset: &str,
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) {
+        let mut config = DatabentoDecodeConfig::default();
+        let err = apply_multiplier_overrides(&mut config, overrides(dataset, &[("ES", value)]))
+            .unwrap_err();
+        assert!(err.contains(expected), "was: {err}");
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case(" ES")]
+    #[case("ES ")]
+    fn test_multiplier_overrides_reject_invalid_product(#[case] product: &str) {
+        let mut config = DatabentoDecodeConfig::default();
+        let err =
+            apply_multiplier_overrides(&mut config, overrides("GLBX.MDP3", &[(product, "50")]))
+                .unwrap_err();
+        assert!(err.contains("Invalid product"), "was: {err}");
+    }
+
+    #[rstest]
+    fn test_multiplier_overrides_alone_keep_default_expiration_rules() {
+        let config = build_decode_config(None, Some(overrides("GLBX.MDP3", &[("ES", "50")])))
+            .unwrap()
+            .unwrap();
+        let default = DatabentoDecodeConfig::default();
+
+        // The default holds one rule (OPRA), so its `Debug` form is order-stable.
+        assert_eq!(
+            format!("{:?}", config.option_expiration),
+            format!("{:?}", default.option_expiration)
+        );
+        assert_eq!(config.multiplier_overrides.len(), 1);
     }
 }

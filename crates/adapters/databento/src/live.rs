@@ -1024,7 +1024,7 @@ impl DatabentoFeedHandler {
         instrument_id_map: &mut AHashMap<u32, CachedInstrumentId>,
         ts_init: UnixNanos,
     ) -> anyhow::Result<Option<InstrumentAny>> {
-        if skip_glbx_outright_without_multiplier(msg) {
+        if skip_glbx_outright_without_multiplier(msg, None) {
             return Ok(None);
         }
 

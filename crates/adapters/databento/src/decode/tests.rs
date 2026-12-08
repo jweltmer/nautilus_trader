@@ -1412,7 +1412,7 @@ fn test_glbx_outright_requires_multiplier(
     msg.unit_of_measure_qty = missing;
     let skipped = decode_instrument_def_msg(&msg, instrument_id, None, None).unwrap();
     let error = if class == b'F' {
-        decode_futures_contract(&msg, instrument_id, None).unwrap_err()
+        decode_futures_contract(&msg, instrument_id, None, None).unwrap_err()
     } else {
         decode_option_contract(&msg, instrument_id, None, None).unwrap_err()
     };
@@ -1426,6 +1426,65 @@ fn test_glbx_outright_requires_multiplier(
             if class == b'F' { "future" } else { "option" }
         )
     );
+}
+
+#[rstest]
+#[case("futures_contract", b'F', "ESU6.XCME")]
+#[case("option", b'C', "ESU6 C9600.XCME")]
+#[case("option", b'P', "ESU6 P6575.XCME")]
+fn test_glbx_multiplier_override_fills_only_a_missing_multiplier(
+    #[case] fixture: &str,
+    #[case] class: u8,
+    #[case] instrument_id: InstrumentId,
+    #[values(0, dbn::UNDEF_PRICE)] missing: i64,
+) {
+    let path = test_data_path().join(format!("test_data.definition.{fixture}.dbn.zst"));
+    let mut stream = Decoder::from_zstd_file(path)
+        .unwrap()
+        .decode_stream::<dbn::InstrumentDefMsg>();
+
+    let mut msg = loop {
+        let msg = stream.next().unwrap().unwrap();
+        if msg.instrument_class as u8 == class {
+            break msg.clone();
+        }
+    };
+    let config_for = |product: &str| {
+        let mut config = DatabentoDecodeConfig::default();
+        config.multiplier_overrides.insert(
+            dbn::Dataset::GlbxMdp3,
+            ahash::AHashMap::from([(Ustr::from(product), quantity(25))]),
+        );
+        config
+    };
+    let own_product = config_for(msg.asset().unwrap());
+    let other_product = config_for("ZZ");
+
+    msg.unit_of_measure_qty = 1_000_000_000;
+    let explicit = decode_instrument_def_msg(&msg, instrument_id, None, Some(&own_product))
+        .unwrap()
+        .unwrap();
+    msg.unit_of_measure_qty = missing;
+    let overridden = decode_instrument_def_msg(&msg, instrument_id, None, Some(&own_product))
+        .unwrap()
+        .unwrap();
+    let typed = if class == b'F' {
+        decode_futures_contract(&msg, instrument_id, None, Some(&own_product))
+            .unwrap()
+            .multiplier
+    } else {
+        decode_option_contract(&msg, instrument_id, None, Some(&own_product))
+            .unwrap()
+            .multiplier
+    };
+    let unmatched =
+        decode_instrument_def_msg(&msg, instrument_id, None, Some(&other_product)).unwrap();
+
+    assert_eq!(msg.asset().unwrap(), "ES");
+    assert_eq!(explicit.multiplier(), quantity(1));
+    assert_eq!(overridden.multiplier(), quantity(25));
+    assert_eq!(typed, quantity(25));
+    assert!(unmatched.is_none());
 }
 
 #[rstest]
