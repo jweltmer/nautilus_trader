@@ -75,6 +75,12 @@ pub(crate) fn ib_account_code(configured: Option<&str>, account_id: AccountId) -
 // Rows of one IB refresh batch arrive within milliseconds of each other.
 const ACCOUNT_SUMMARY_QUIET: Duration = Duration::from_secs(1);
 
+// Bounds a `reqAccountUpdates` snapshot, which IB normally ends within a second.
+const ACCOUNT_UPDATES_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Serializes the `reqAccountUpdates` snapshots of one IB client.
+pub type AccountUpdatesLock = Arc<tokio::sync::Mutex<()>>;
+
 pub type AccountSnapshot = (Vec<AccountBalance>, Vec<MarginBalance>, Option<Params>);
 
 type AccountSummaryStream = FilterDataStream<Subscription<AccountSummaryResult>>;
@@ -96,12 +102,13 @@ struct AccountSummaryAccumulator {
 /// Returns an error if the account summary subscription fails.
 pub async fn subscribe_account_summary(
     client: &Arc<Client>,
+    updates_lock: &AccountUpdatesLock,
     ib_account: Ustr,
 ) -> anyhow::Result<AccountSnapshot> {
     let mut subscription = open_account_summary(client, ib_account).await?;
     let mut accumulator = AccountSummaryAccumulator::default();
     read_account_summary_cycle(&mut subscription, ib_account, &mut accumulator, None).await;
-    account_snapshot(client, ib_account, &accumulator).await
+    account_snapshot(client, updates_lock, ib_account, &accumulator).await
 }
 
 /// Subscribe to account summary, deliver the first snapshot, and keep the subscription open.
@@ -115,6 +122,7 @@ pub async fn subscribe_account_summary(
 /// Returns an error if the subscription fails or the first snapshot cannot be built.
 pub async fn stream_account_summary<F>(
     client: &Arc<Client>,
+    updates_lock: &AccountUpdatesLock,
     ib_account: Ustr,
     request_timeout: Duration,
     session_tasks: &TaskGroup,
@@ -126,11 +134,12 @@ where
     let mut subscription = open_account_summary(client, ib_account).await?;
     let mut accumulator = AccountSummaryAccumulator::default();
     read_account_summary_cycle(&mut subscription, ib_account, &mut accumulator, None).await;
-    on_snapshot(account_snapshot(client, ib_account, &accumulator).await?);
+    on_snapshot(account_snapshot(client, updates_lock, ib_account, &accumulator).await?);
 
     let snapshot_client = Arc::clone(client);
+    let snapshot_lock = Arc::clone(updates_lock);
     let build_snapshot = async move |accumulator: &AccountSummaryAccumulator| {
-        account_snapshot(&snapshot_client, ib_account, accumulator).await
+        account_snapshot(&snapshot_client, &snapshot_lock, ib_account, accumulator).await
     };
     let open_client = Arc::clone(client);
     let open = move || {
@@ -352,12 +361,15 @@ where
 
 async fn account_snapshot(
     client: &Arc<Client>,
+    updates_lock: &AccountUpdatesLock,
     ib_account: Ustr,
     accumulator: &AccountSummaryAccumulator,
 ) -> anyhow::Result<AccountSnapshot> {
     let mut info = accumulator.info.clone();
 
-    if let Err(e) = merge_account_updates_snapshot(client, ib_account.as_str(), &mut info).await {
+    if let Err(e) =
+        merge_account_updates_snapshot(client, updates_lock, ib_account.as_str(), &mut info).await
+    {
         tracing::warn!("Failed to collect account updates: {}", e);
     }
 
@@ -382,34 +394,70 @@ async fn account_snapshot(
     ))
 }
 
-// Drains one `reqAccountUpdates` snapshot into `info`, keyed by the raw IB key like the
-// summary tags. Dropping the subscription sends the cancel, so no stream stays open.
+// Merges one `reqAccountUpdates` snapshot into `info`, keyed by the raw IB key like the
+// summary tags. ibapi shares one subscription count per account, so a request sent while
+// another snapshot is live makes ibapi withhold that snapshot's cancel, and IB never ends the
+// next one. The lock keeps snapshots apart, and the spawned task still cancels and releases the
+// lock when the caller's timeout drops this future.
 async fn merge_account_updates_snapshot(
     client: &Arc<Client>,
+    updates_lock: &AccountUpdatesLock,
     raw_account_id: &str,
     info: &mut IndexMap<String, serde_json::Value>,
 ) -> anyhow::Result<()> {
+    let guard = Arc::clone(updates_lock).lock_owned().await;
+    let client = Arc::clone(client);
+    let account = raw_account_id.to_string();
+    let values = tokio::spawn(async move {
+        let _guard = guard;
+        read_account_updates_snapshot(&client, &account).await
+    })
+    .await
+    .context("Account updates task failed")??;
+    info.extend(values);
+
+    Ok(())
+}
+
+async fn read_account_updates_snapshot(
+    client: &Client,
+    raw_account_id: &str,
+) -> anyhow::Result<IndexMap<String, serde_json::Value>> {
     let account = IbAccountId(raw_account_id.to_string());
-    let subscription = client
+    let mut subscription = client
         .account_updates(&account)
         .await
         .context("Failed to subscribe to account updates")?;
-    let mut subscription = subscription.filter_data();
+    let mut values = IndexMap::new();
 
-    while let Some(result) = subscription.next().await {
-        match result {
-            Ok(AccountUpdate::AccountValue(value)) => {
-                merge_account_value(info, raw_account_id, &value);
-            }
-            Ok(AccountUpdate::End) => break,
-            Ok(AccountUpdate::PortfolioValue(_) | AccountUpdate::UpdateTime(_)) => {}
-            Err(e) => {
-                tracing::warn!("Error receiving account updates: {}", e);
+    let drain = async {
+        let mut updates = (&mut subscription).filter_data();
+        while let Some(result) = updates.next().await {
+            match result {
+                Ok(AccountUpdate::AccountValue(value)) => {
+                    merge_account_value(&mut values, raw_account_id, &value);
+                }
+                Ok(AccountUpdate::End) => break,
+                Ok(AccountUpdate::PortfolioValue(_) | AccountUpdate::UpdateTime(_)) => {}
+                Err(e) => {
+                    tracing::warn!("Error receiving account updates: {}", e);
+                }
             }
         }
+    };
+
+    if tokio::time::timeout(ACCOUNT_UPDATES_TIMEOUT, drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Account updates snapshot did not end within {ACCOUNT_UPDATES_TIMEOUT:?}");
     }
 
-    Ok(())
+    // Awaited rather than dropped: a dropped subscription sends its cancel from a spawned task,
+    // which the next snapshot's request can overtake.
+    subscription.cancel().await;
+
+    Ok(values)
 }
 
 fn merge_account_value(
@@ -954,13 +1002,16 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        ACCOUNT_SUMMARY_QUIET, AccountSummaryAccumulator, AccountSummaryTags,
+        ACCOUNT_SUMMARY_QUIET, AccountSummaryAccumulator, AccountSummaryTags, AccountUpdatesLock,
         check_external_position_change, create_position_tracker, finalize_account_summary_balances,
         ib_account_code, merge_account_summary_balance, merge_account_summary_margin,
-        merge_account_value, parse_currency, read_account_summary_cycle, record_own_fill,
-        run_account_summary_stream,
+        merge_account_updates_snapshot, merge_account_value, parse_currency,
+        read_account_summary_cycle, record_own_fill, run_account_summary_stream,
     };
-    use crate::execution::updates::RebindDelays;
+    use crate::{
+        execution::updates::RebindDelays,
+        stubs::{IbExchange, with_ib_replay},
+    };
 
     fn margin_summary(tag: &str, value: &str, currency: &str) -> AccountSummary {
         AccountSummary {
@@ -1355,6 +1406,113 @@ mod tests {
         assert_eq!(info.len(), 2);
         assert_eq!(info.get_str("TotalCashValue"), Some("1250.50"));
         assert_eq!(info.get_str("PostExpirationMargin"), Some("391668.36"));
+    }
+
+    fn proto_string(tag: u8, value: &str) -> Vec<u8> {
+        let mut field = vec![(tag << 3) | 2, u8::try_from(value.len()).unwrap()];
+        field.extend_from_slice(value.as_bytes());
+        field
+    }
+
+    fn ib_frame(message_id: i32, proto: &[u8]) -> Vec<u8> {
+        let mut frame = u32::try_from(proto.len() + 4)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        frame.extend_from_slice(&message_id.to_be_bytes());
+        frame.extend_from_slice(proto);
+        frame
+    }
+
+    // One `reqAccountUpdates` snapshot: a value for `PostExpirationExcess`, then the end marker
+    fn account_updates_exchange(excess: &str) -> IbExchange {
+        let value = [
+            proto_string(1, "PostExpirationExcess"),
+            proto_string(2, excess),
+            proto_string(3, "USD"),
+            proto_string(4, "DU123"),
+        ]
+        .concat();
+        IbExchange {
+            request_body: Some([vec![0x08, 0x01], proto_string(2, "DU123")].concat()),
+            request: 206,
+            responses: vec![
+                ib_frame(206, &value),
+                ib_frame(254, &proto_string(1, "DU123")),
+            ],
+        }
+    }
+
+    fn account_updates_cancel_exchange() -> IbExchange {
+        IbExchange {
+            request_body: Some(vec![0x08, 0x00]),
+            request: 206,
+            responses: vec![],
+        }
+    }
+
+    fn account_updates_replay() -> Vec<IbExchange> {
+        let start = IbExchange {
+            request_body: None,
+            request: 271,
+            responses: vec![
+                vec![0, 0, 0, 6, 0, 0, 0, 209, 8, 100],
+                vec![0, 0, 0, 11, 0, 0, 0, 215, 10, 5, 68, 85, 49, 50, 51],
+            ],
+        };
+        // The gateway sees each cancel before the next request, so it ends the second
+        // snapshot as it did the first.
+        vec![
+            start,
+            account_updates_exchange("100"),
+            account_updates_cancel_exchange(),
+            account_updates_exchange("200"),
+            account_updates_cancel_exchange(),
+        ]
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_back_to_back_account_updates_snapshots_each_cancel_before_the_next() {
+        let info = with_ib_replay(account_updates_replay(), async |client| {
+            let lock = AccountUpdatesLock::default();
+            let mut first = IndexMap::new();
+            merge_account_updates_snapshot(&client, &lock, "DU123", &mut first)
+                .await
+                .unwrap();
+            let mut second = IndexMap::new();
+            merge_account_updates_snapshot(&client, &lock, "DU123", &mut second)
+                .await
+                .unwrap();
+            (Params::new(first), Params::new(second))
+        })
+        .await;
+
+        assert_eq!(info.0.get_str("PostExpirationExcess"), Some("100"));
+        assert_eq!(info.1.get_str("PostExpirationExcess"), Some("200"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_concurrent_account_updates_snapshots_run_one_at_a_time() {
+        let excess = with_ib_replay(account_updates_replay(), async |client| {
+            let lock = AccountUpdatesLock::default();
+            let mut first = IndexMap::new();
+            let mut second = IndexMap::new();
+            let (a, b) = tokio::join!(
+                merge_account_updates_snapshot(&client, &lock, "DU123", &mut first),
+                merge_account_updates_snapshot(&client, &lock, "DU123", &mut second),
+            );
+            a.unwrap();
+            b.unwrap();
+            let mut excess = [Params::new(first), Params::new(second)]
+                .map(|info| info.get_str("PostExpirationExcess").map(str::to_string));
+            excess.sort();
+            excess
+        })
+        .await;
+
+        assert_eq!(excess, [Some("100".to_string()), Some("200".to_string())]);
     }
 
     type SummaryStream = BoxStream<'static, Result<AccountSummaryResult, ibapi::Error>>;
