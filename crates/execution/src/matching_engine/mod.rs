@@ -19,6 +19,7 @@ pub mod config;
 pub mod ids_generator;
 pub mod inflight;
 pub mod orders;
+pub mod precision;
 
 mod book;
 mod settlement;
@@ -87,6 +88,7 @@ use self::{
     ids_generator::IdsGenerator,
     inflight::InflightOrders,
     orders::{MatchingOrders, OtoCommand},
+    precision::DataPrecision,
 };
 use crate::{
     engine::netting_position_id,
@@ -1324,28 +1326,21 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    fn check_price_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
-        let expected = self.instrument.price_precision();
-        if actual != expected {
-            anyhow::bail!(
-                "Invalid {field} precision {actual}, expected {expected} for {}",
-                self.instrument.id()
-            );
+    // Returns the precision market data for this engine's instrument must match
+    fn data_precision(&self) -> DataPrecision {
+        DataPrecision {
+            instrument_id: self.instrument.id(),
+            price_precision: self.instrument.price_precision(),
+            size_precision: self.instrument.size_precision(),
         }
+    }
 
-        Ok(())
+    fn check_price_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
+        self.data_precision().check_price(actual, field)
     }
 
     fn check_size_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
-        let expected = self.instrument.size_precision();
-        if actual != expected {
-            anyhow::bail!(
-                "Invalid {field} precision {actual}, expected {expected} for {}",
-                self.instrument.id()
-            );
-        }
-
-        Ok(())
+        self.data_precision().check_size(actual, field)
     }
 
     /// Returns the number of market data events skipped for precision mismatches since reset.
