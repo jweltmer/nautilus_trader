@@ -15,10 +15,13 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use databento::dbn::{InstrumentDefMsg, Publisher, RecordHeader, record::str_to_c_chars, rtype};
+use ahash::AHashMap;
+use databento::dbn::{
+    Dataset, InstrumentDefMsg, Publisher, RecordHeader, record::str_to_c_chars, rtype,
+};
 use nautilus_common::{cache::Cache, clock::VirtualClock};
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_databento::decode::decode_instrument_def_msg;
+use nautilus_databento::decode::{DatabentoDecodeConfig, decode_instrument_def_msg};
 use nautilus_execution::{
     matching_engine::{OrderMatchingEngine, config::OrderMatchingEngineConfig},
     models::{
@@ -39,9 +42,14 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use rstest::rstest;
+use ustr::Ustr;
 
 #[rstest]
-fn test_glbx_decoded_weekly_option_delivers_one_future_per_contract() {
+#[case::carried_multiplier(false)]
+#[case::multiplier_override(true)]
+fn test_glbx_decoded_weekly_option_delivers_one_future_per_contract(
+    #[case] option_multiplier_overridden: bool,
+) {
     let ts_recv = 1_794_960_000_000_000_000;
     let option_id = InstrumentId::from("E3DX6 C6800.GLBX");
     let future_id = InstrumentId::from("ESZ6.GLBX");
@@ -91,6 +99,20 @@ fn test_glbx_decoded_weekly_option_delivers_one_future_per_contract() {
         ..future
     };
 
+    let mut decode_config = DatabentoDecodeConfig::default();
+    let option = if option_multiplier_overridden {
+        decode_config.multiplier_overrides.insert(
+            Dataset::GlbxMdp3,
+            AHashMap::from([(Ustr::from("E3D"), Quantity::from(50))]),
+        );
+        InstrumentDefMsg {
+            unit_of_measure_qty: databento::dbn::UNDEF_PRICE,
+            ..option
+        }
+    } else {
+        option
+    };
+
     let skipped =
         decode_instrument_def_msg(&missing_future_multiplier, future_id, None, None).unwrap();
     let future = decode_instrument_def_msg(&future, future_id, None, None)
@@ -98,7 +120,7 @@ fn test_glbx_decoded_weekly_option_delivers_one_future_per_contract() {
         .unwrap();
 
     let InstrumentAny::OptionContract(mut option) =
-        decode_instrument_def_msg(&option, option_id, None, None)
+        decode_instrument_def_msg(&option, option_id, None, Some(&decode_config))
             .unwrap()
             .unwrap()
     else {
