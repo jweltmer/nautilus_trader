@@ -31,6 +31,15 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const TRADE_ID_COUNTER_START: usize = 19;
 
+/// The counters of an [`IdsGenerator`], which another generator for the same venue and raw ID
+/// can take over to continue its identifier sequences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdsCounters {
+    positions: usize,
+    orders: usize,
+    executions: usize,
+}
+
 /// Generates venue order, position, and trade identifiers.
 pub struct IdsGenerator {
     venue: Venue,
@@ -81,6 +90,23 @@ impl IdsGenerator {
         self.position_count = 0;
         self.order_count = 0;
         self.execution_count = 0;
+    }
+
+    /// Returns the identifier counters.
+    #[must_use]
+    pub(crate) const fn counters(&self) -> IdsCounters {
+        IdsCounters {
+            positions: self.position_count,
+            orders: self.order_count,
+            executions: self.execution_count,
+        }
+    }
+
+    /// Sets the identifier counters, continuing the sequences they were taken from.
+    pub(crate) const fn set_counters(&mut self, counters: IdsCounters) {
+        self.position_count = counters.positions;
+        self.order_count = counters.orders;
+        self.execution_count = counters.executions;
     }
 
     /// Retrieves or generates a unique venue order ID for the given order.
