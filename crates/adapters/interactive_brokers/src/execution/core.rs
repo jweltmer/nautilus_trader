@@ -98,8 +98,8 @@ pub(super) use ustr::Ustr;
 
 pub(super) use super::{
     account::{
-        AccountSnapshot, PositionTracker, create_position_tracker, ib_account_code,
-        initialize_position_tracking, record_own_fill, stream_account_summary,
+        AccountSnapshot, AccountUpdatesLock, PositionTracker, create_position_tracker,
+        ib_account_code, initialize_position_tracking, record_own_fill, stream_account_summary,
         subscribe_account_summary, subscribe_positions,
     },
     parse,
@@ -164,6 +164,8 @@ pub struct InteractiveBrokersExecutionClient {
     pub(super) next_order_id: Arc<Mutex<i32>>,
     /// Serializes order submissions so TWS receives monotonically increasing order IDs.
     pub(super) order_submit_lock: Arc<AsyncMutex<()>>,
+    /// Serializes `reqAccountUpdates` snapshots, which IB and ibapi track once per account.
+    pub(super) account_updates_lock: AccountUpdatesLock,
     /// Per-order state and indexes.
     pub(super) orders: OrderTracker,
     /// Commission cache by execution ID (to merge with fill reports).
@@ -511,6 +513,7 @@ impl InteractiveBrokersExecutionClient {
             session_tasks,
             next_order_id: Arc::new(Mutex::new(0)),
             order_submit_lock: Arc::new(AsyncMutex::new(())),
+            account_updates_lock: Arc::new(AsyncMutex::new(())),
             orders,
             commission_cache: Arc::new(Mutex::new(CommissionCache::new())),
             pending_execution_cache: Arc::new(Mutex::new(PendingExecutionCache::new())),
@@ -1309,6 +1312,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
         if let Err(e) = stream_account_summary(
             &client,
+            &self.account_updates_lock,
             self.ib_account,
             Duration::from_secs(self.config.request_timeout),
             &self.session_tasks,
@@ -1565,6 +1569,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let client = self.ib_client.as_ref().context("IB client not connected")?;
 
         let client_clone = client.as_arc().clone();
+        let account_updates_lock = Arc::clone(&self.account_updates_lock);
         let ib_account = self.ib_account;
         let request_timeout_secs = self.config.request_timeout;
         let send_account_state = self.account_state_sender();
@@ -1573,7 +1578,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             let timeout_dur = Duration::from_secs(request_timeout_secs);
             let result = tokio::time::timeout(
                 timeout_dur,
-                subscribe_account_summary(&client_clone, ib_account),
+                subscribe_account_summary(&client_clone, &account_updates_lock, ib_account),
             )
             .await;
 
