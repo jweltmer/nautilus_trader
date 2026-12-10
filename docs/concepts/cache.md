@@ -92,10 +92,10 @@ node_config = LiveNodeConfig(
 :::tip
 By default, `data_capacity` retains up to 10,000 values per instrument history or custom data topic.
 `bar_capacity` retains up to 10,000 bars per bar type. These are separate limits, not combined totals.
-Custom histories reserve space for the full `data_capacity` on first insertion, even if they remain
-short. Memory use grows with the capacity and number of distinct topics. Custom and built-in histories
-share this setting. Set each capacity to a value in `[1, 1_000_000]`. Increase them when a strategy
-needs a longer in-memory lookback and the additional memory use is acceptable.
+Each history allocates storage as values arrive, up to its capacity. Memory use grows with the
+values held and the number of distinct instruments, bar types and topics. Custom and built-in
+histories share `data_capacity`. Set each capacity to a value in `[1, 1_000_000]`. Increase them
+when a strategy needs a longer in-memory lookback and the additional memory use is acceptable.
 :::
 
 ### Configuration options
