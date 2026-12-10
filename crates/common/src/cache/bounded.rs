@@ -24,7 +24,7 @@ use super::config::check_cache_data_capacity;
 /// A bounded deque that maintains at most `capacity` elements.
 ///
 /// Uses a `VecDeque` internally with runtime-configured capacity.
-/// When capacity is exceeded on `push_front`, the oldest entry (back) is automatically evicted.
+/// At capacity, `push_front` and `insert` evict the oldest entry (back).
 #[derive(Clone, Debug)]
 pub(super) struct BoundedVecDeque<T> {
     inner: VecDeque<T>,
@@ -85,17 +85,25 @@ impl<T> BoundedVecDeque<T> {
 
     /// Inserts an item at `index`, shifting following items toward the back.
     ///
-    /// If at capacity, the oldest item (back) is evicted.
+    /// If at capacity, the oldest item (back) is evicted, which may be `item` itself.
     ///
     /// # Panics
     ///
     /// Panics if `index` is greater than the number of elements.
     pub(super) fn insert(&mut self, index: usize, item: T) {
-        self.inner.insert(index, item);
+        let len = self.inner.len();
+        assert!(index <= len, "index {index} out of bounds for len {len}");
 
-        if self.inner.len() > self.capacity {
+        if len >= self.capacity {
+            // A full deque evicts the oldest item, which is the new item at the back
+            if index == len {
+                return;
+            }
+
             self.inner.pop_back();
         }
+
+        self.inner.insert(index, item);
     }
 
     /// Returns the number of elements.
@@ -305,6 +313,41 @@ mod tests {
         assert_eq!(deque.len(), 3);
     }
 
+    #[rstest]
+    fn test_insert_at_capacity_evicts_before_inserting() {
+        let mut deque = BoundedVecDeque::new(100);
+        for i in 0..100 {
+            deque.push_front(i * 10);
+        }
+        // front=[990, ..., 0]=back
+        let allocated = deque.inner.capacity();
+
+        deque.insert(50, 495);
+        deque.insert(100, 1);
+
+        let mut expected: Vec<_> = (1..100).rev().map(|i| i * 10).collect();
+        expected.insert(50, 495);
+        let items: Vec<_> = deque.iter().copied().collect();
+        assert_eq!(items, expected);
+        assert_eq!(deque.inner.capacity(), allocated);
+    }
+
+    #[rstest]
+    fn test_insert_beyond_len_at_capacity_panics_before_any_change() {
+        let mut deque = BoundedVecDeque::new(2);
+        deque.push_front(1);
+        deque.push_front(2);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            deque.insert(3, 0);
+        }));
+
+        let message = result.unwrap_err().downcast::<String>().unwrap();
+        assert_eq!(*message, "index 3 out of bounds for len 2");
+        let items: Vec<_> = deque.iter().copied().collect();
+        assert_eq!(items, vec![2, 1]);
+    }
+
     proptest! {
         #[rstest]
         fn prop_len_never_exceeds_capacity(
@@ -333,6 +376,30 @@ mod tests {
             let expected: Vec<_> = items.iter().rev().take(capacity).copied().collect();
 
             prop_assert_eq!(actual, expected);
+        }
+
+        #[rstest]
+        fn prop_storage_never_exceeds_capacity(
+            capacity in 1_usize..64,
+            ops in proptest::collection::vec((any::<bool>(), any::<usize>()), 0..256),
+        ) {
+            let mut deque = BoundedVecDeque::new(capacity);
+            let mut model = Vec::new();
+
+            for (item, (by_insert, seed)) in ops.into_iter().enumerate() {
+                if by_insert {
+                    let index = seed % (deque.len() + 1);
+                    deque.insert(index, item);
+                    model.insert(index, item);
+                } else {
+                    deque.push_front(item);
+                    model.insert(0, item);
+                }
+                model.truncate(capacity);
+
+                prop_assert!(deque.iter().eq(model.iter()));
+                prop_assert!(deque.inner.capacity() <= capacity);
+            }
         }
     }
 }
