@@ -38,8 +38,8 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     enums::{
-        AccountType, AssetClass, OmsType, OrderSide, OrderType, PositionSide, TimeInForce,
-        TriggerType,
+        AccountType, AssetClass, AvgPxReconciliation, OmsType, OrderSide, OrderType, PositionSide,
+        TimeInForce, TriggerType,
     },
     events::{AccountState, OrderDeniedReason, OrderInitialized},
     identifiers::{
@@ -84,9 +84,18 @@ fn create_test_execution_client() -> (
     tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     Rc<RefCell<Cache>>,
 ) {
+    create_test_execution_client_with_cache(Rc::new(RefCell::new(Cache::default())))
+}
+
+fn create_test_execution_client_with_cache(
+    cache: Rc<RefCell<Cache>>,
+) -> (
+    InteractiveBrokersExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
     let trader_id = TraderId::from("TESTER-001");
     let account_id = AccountId::from("IB-001");
-    let cache = Rc::new(RefCell::new(Cache::default()));
 
     let core = ExecutionClientCore::new(
         trader_id,
@@ -7869,6 +7878,195 @@ fn test_startup_covers_each_leg_of_a_deferred_combo() {
 
     assert_eq!(flat.position_side, PositionSide::Flat);
     assert_eq!(flat.signed_decimal_qty, Decimal::ZERO);
+}
+
+const OZN_CONTRACT_ID: i32 = 700_001;
+
+// A Treasury note futures option, with a tick of 1/64 and a multiplier of 1000
+fn create_test_ozn_contract() -> Contract {
+    Contract {
+        contract_id: OZN_CONTRACT_ID,
+        symbol: IBSymbol::from("ZN"),
+        security_type: SecurityType::FuturesOption,
+        last_trade_date_or_contract_month: String::from("20261224"),
+        strike: 112.0,
+        right: Some(OptionRight::Call),
+        multiplier: String::from("1000"),
+        exchange: Exchange::from("CBOT"),
+        currency: IBCurrency::from("USD"),
+        local_symbol: String::from("OZNF7 C1120"),
+        trading_class: String::from("OZN"),
+        ..Default::default()
+    }
+}
+
+fn create_test_ozn_instrument() -> InstrumentAny {
+    let details = ibapi::contracts::ContractDetails {
+        contract: create_test_ozn_contract(),
+        min_tick: 0.015625,
+        price_magnifier: 1,
+        under_symbol: String::from("ZNH7"),
+        under_security_type: String::from("FUT"),
+        ..Default::default()
+    };
+
+    crate::providers::parse::parse_ib_contract_to_instrument(
+        &details,
+        InstrumentId::from("OZNF7 C1120.CBOT"),
+    )
+    .unwrap()
+}
+
+fn create_test_ozn_execution_data(side: OrderSide, quantity: f64) -> ExecutionData {
+    let execution = Execution {
+        execution_id: String::from("exec-ozn-001"),
+        order_id: 501,
+        time: String::from("20261208 10:00:00 US/Central"),
+        side: match side {
+            OrderSide::Buy => ExecutionSide::Bought,
+            _ => ExecutionSide::Sold,
+        },
+        shares: quantity,
+        price: 0.5,
+        perm_id: 900_501,
+        client_id: 187,
+        liquidation: 0,
+        account_number: String::from("DU187075"),
+        exchange: String::from("CBOT"),
+        cumulative_quantity: quantity,
+        average_price: 0.5,
+        order_reference: String::new(),
+        ev_rule: String::new(),
+        ev_multiplier: None,
+        model_code: String::new(),
+        last_liquidity: Liquidity::AddedLiquidity,
+        pending_price_revision: false,
+        submitter: String::new(),
+    };
+
+    ExecutionData {
+        request_id: 0,
+        contract: create_test_ozn_contract(),
+        execution,
+    }
+}
+
+// A session opens the position at 0.50 for 2.02 per contract. On a restart in a later session IB
+// returns no executions, so its average cost stays: 0.502020 for a long and 0.497980 for a short,
+// beyond the comparison's allowance around the cached 0.50.
+#[rstest]
+#[case::long(OrderSide::Buy, PositionSide::Long, 1, 502.02)]
+#[case::short(OrderSide::Sell, PositionSide::Short, 1, 497.98)]
+#[case::long_two(OrderSide::Buy, PositionSide::Long, 2, 502.02)]
+#[case::short_two(OrderSide::Sell, PositionSide::Short, 2, 497.98)]
+fn test_restart_keeps_entry_price_of_position_opened_in_earlier_session(
+    #[case] order_side: OrderSide,
+    #[case] side: PositionSide,
+    #[case] quantity: u64,
+    #[case] average_cost: f64,
+) {
+    let ozn = create_test_ozn_instrument();
+    let (client, _, cache) = create_test_execution_client();
+    client
+        .instrument_provider
+        .insert_test_instrument(ozn.clone(), OZN_CONTRACT_ID, 1);
+    cache.borrow_mut().add_instrument(ozn.clone()).unwrap();
+    let position_report = |client: &InteractiveBrokersExecutionClient| {
+        PositionStatusReport::new(
+            client.core.account_id,
+            ozn.id(),
+            side,
+            Quantity::from(quantity),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+            None,
+            IbReportContext::position_avg_px_open(&ozn, average_cost),
+        )
+        .with_avg_px_open_precision(ozn.price_precision())
+    };
+
+    let context = report_context(&client);
+    let cmd = create_test_fills_cmd();
+    let mut collector = FillReportCollector::new(&context, &cmd, UnixNanos::default());
+    collector.push(Ok(Executions::ExecutionData(
+        create_test_ozn_execution_data(order_side, quantity as f64),
+    )));
+    collector.push(Ok(Executions::CommissionReport(
+        create_test_commission_report("exec-ozn-001", 2.02 * quantity as f64),
+    )));
+    let (evidence, _) = collector.finish();
+    let order_report = OrderStatusReport::new(
+        client.core.account_id,
+        ozn.id(),
+        None,
+        VenueOrderId::from("PERM-900501"),
+        order_side.into(),
+        OrderType::Market,
+        TimeInForce::Day,
+        OrderStatus::Filled,
+        Quantity::from(quantity),
+        Quantity::from(quantity),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    );
+    let opening_session = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            None,
+            OrderEvidence {
+                reports: vec![order_report],
+                open_order_ids: AHashSet::new(),
+                skipped_completed_orders_in_window: false,
+            },
+            evidence,
+            vec![position_report(&client)],
+        )
+        .unwrap();
+    let unresolved = reconcile_startup_snapshot(client, &cache, &opening_session);
+
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+
+    let (client, _, cache) = create_test_execution_client_with_cache(cache);
+    client
+        .instrument_provider
+        .insert_test_instrument(ozn.clone(), OZN_CONTRACT_ID, 1);
+    let restart = client
+        .assemble_mass_status(
+            UnixNanos::new(3),
+            None,
+            OrderEvidence {
+                reports: Vec::new(),
+                open_order_ids: AHashSet::new(),
+                skipped_completed_orders_in_window: false,
+            },
+            FillEvidence::default(),
+            vec![position_report(&client)],
+        )
+        .unwrap();
+    let report = restart.position_reports()[&ozn.id()][0].clone();
+    let unresolved = reconcile_startup_snapshot(client, &cache, &restart);
+
+    assert_eq!(
+        report.avg_px_open,
+        IbReportContext::position_avg_px_open(&ozn, average_cost)
+    );
+    assert_eq!(
+        report.avg_px_open_reconciliation,
+        AvgPxReconciliation::OpeningOnly
+    );
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+
+    let cache = cache.borrow();
+    let positions = cache.positions_open(None, Some(&ozn.id()), None, None, None);
+    let [position] = positions.as_slice() else {
+        panic!("expected one open position");
+    };
+
+    assert_eq!(position.quantity, Quantity::from(quantity));
+    assert_eq!(position.avg_px_open, dec!(0.5));
 }
 
 #[rstest]
