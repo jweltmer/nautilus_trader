@@ -21,9 +21,15 @@ use nautilus_core::correctness::{CorrectnessResultExt, FAILED};
 
 use super::config::check_cache_data_capacity;
 
+/// The first allocation of a growing [`BoundedVecDeque`], capped at its capacity.
+///
+/// std uses the same minimum for elements up to 1 KiB.
+const MIN_ALLOCATION: usize = 4;
+
 /// A bounded deque that maintains at most `capacity` elements.
 ///
-/// Uses a `VecDeque` internally with runtime-configured capacity.
+/// Uses a `VecDeque` internally with runtime-configured capacity, allocating storage as elements
+/// arrive, up to `capacity`.
 /// At capacity, `push_front` and `insert` evict the oldest entry (back).
 #[derive(Clone, Debug)]
 pub(super) struct BoundedVecDeque<T> {
@@ -42,8 +48,22 @@ impl<T> BoundedVecDeque<T> {
         check_cache_data_capacity(capacity, stringify!(capacity)).expect_display(FAILED);
 
         Self {
-            inner: VecDeque::with_capacity(capacity),
+            inner: VecDeque::new(),
             capacity,
+        }
+    }
+
+    /// Makes room for one more element, doubling storage up to `capacity` rather than past it.
+    ///
+    /// Left to itself, `VecDeque` doubles past the bound: a deque capped at 10,000 would grow to
+    /// 16,384 slots. The bound relies on `reserve_exact` allocating exactly what it is asked for,
+    /// which std implements but does not guarantee.
+    fn reserve_one(&mut self) {
+        let len = self.inner.len();
+
+        if len == self.inner.capacity() {
+            let target = len.saturating_mul(2).max(MIN_ALLOCATION).min(self.capacity);
+            self.inner.reserve_exact(target - len);
         }
     }
 
@@ -51,6 +71,8 @@ impl<T> BoundedVecDeque<T> {
     pub(super) fn push_front(&mut self, item: T) {
         if self.inner.len() >= self.capacity {
             self.inner.pop_back();
+        } else {
+            self.reserve_one();
         }
 
         self.inner.push_front(item);
@@ -101,6 +123,8 @@ impl<T> BoundedVecDeque<T> {
             }
 
             self.inner.pop_back();
+        } else {
+            self.reserve_one();
         }
 
         self.inner.insert(index, item);
@@ -160,10 +184,46 @@ mod tests {
     }
 
     #[rstest]
-    fn test_new_accepts_maximum_capacity() {
+    fn test_new_accepts_maximum_capacity_without_allocating() {
         let deque: BoundedVecDeque<i32> = BoundedVecDeque::new(MAX_CACHE_DATA_CAPACITY);
 
-        assert!(deque.inner.capacity() >= MAX_CACHE_DATA_CAPACITY);
+        assert_eq!(deque.inner.capacity(), 0);
+    }
+
+    #[rstest]
+    #[case(1, false, vec![1])]
+    #[case(3, false, vec![3])]
+    #[case(8, false, vec![4, 8])]
+    #[case(100, false, vec![4, 8, 16, 32, 64, 100])]
+    #[case(
+        10_000,
+        false,
+        vec![4, 8, 16, 32, 64, 128, 256, 512, 1_024, 2_048, 4_096, 8_192, 10_000],
+    )]
+    #[case(1, true, vec![1])]
+    #[case(100, true, vec![4, 8, 16, 32, 64, 100])]
+    fn test_allocation_doubles_up_to_capacity(
+        #[case] capacity: usize,
+        #[case] by_insert: bool,
+        #[case] expected: Vec<usize>,
+    ) {
+        let mut deque = BoundedVecDeque::new(capacity);
+        let mut allocations = Vec::new();
+
+        for i in 0..capacity * 2 {
+            if by_insert {
+                deque.insert(0, i);
+            } else {
+                deque.push_front(i);
+            }
+
+            if allocations.last() != Some(&deque.inner.capacity()) {
+                allocations.push(deque.inner.capacity());
+            }
+        }
+
+        assert_eq!(allocations, expected);
+        assert_eq!(deque.len(), capacity);
     }
 
     #[rstest]
