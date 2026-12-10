@@ -28,8 +28,8 @@ use jiff::{
 use nautilus_core::{UnixNanos, datetime::get_timezone};
 use nautilus_model::{
     enums::{
-        ContingencyType, LiquiditySide, OrderSide, OrderStatus as NautilusOrderStatus, OrderType,
-        TimeInForce, TrailingOffsetType,
+        AvgPxReconciliation, ContingencyType, LiquiditySide, OrderSide,
+        OrderStatus as NautilusOrderStatus, OrderType, TimeInForce, TrailingOffsetType,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::Instrument,
@@ -214,6 +214,11 @@ impl FillEvidence {
 /// the position keeps IB's average cost, which position recovery prices from, with the
 /// one-tick precision the report was built with. A replaced average is the fills' own,
 /// unrounded, so its precision is cleared and reconciliation uses only the relative tolerance.
+///
+/// When the window cannot rebuild the lot at all, as for a position opened in an earlier session,
+/// the kept average cost includes commissions that a cached average fill price does not, so it
+/// is marked [`AvgPxReconciliation::OpeningOnly`]. It stays `Match` when an execution in the
+/// window lacks its commission report, since startup then prices that execution from it.
 pub(crate) fn fill_position_avg_px_from_fills(
     position_reports: &mut [PositionStatusReport],
     evidence: &FillEvidence,
@@ -258,6 +263,9 @@ pub(crate) fn fill_position_avg_px_from_fills(
         let pre_window_qty = report.signed_decimal_qty - window_qty;
 
         let Some(lot) = entry_after_window(pre_window_qty, &fills) else {
+            if evidence.missing_commissions.is_empty() {
+                report.avg_px_open_reconciliation = AvgPxReconciliation::OpeningOnly;
+            }
             continue;
         };
 
@@ -1194,6 +1202,77 @@ mod tests {
         );
 
         assert_eq!(avg_px_open, Some(Decimal::from_str(expected).unwrap()));
+    }
+
+    #[rstest]
+    // An average cost the window cannot rebuild is never compared with the cached average,
+    // while a replaced or contradicted one is
+    #[case::no_fills(vec![], false, "229.81", AvgPxReconciliation::OpeningOnly)]
+    #[case::remnant_reduced_in_window(
+        vec![(OrderSide::Sell, "2", "235.00")],
+        false,
+        "229.81",
+        AvgPxReconciliation::OpeningOnly
+    )]
+    #[case::replaced(
+        vec![(OrderSide::Buy, "7", "229.67")],
+        false,
+        "229.67",
+        AvgPxReconciliation::Match
+    )]
+    #[case::average_cost_disagrees(
+        vec![(OrderSide::Buy, "7", "230.40")],
+        false,
+        "229.81",
+        AvgPxReconciliation::Match
+    )]
+    // Startup prices the execution missing its commission report from the average cost
+    #[case::missing_commission(vec![], true, "229.81", AvgPxReconciliation::Match)]
+    fn test_fill_position_avg_px_from_fills_marks_unrebuilt_average_cost(
+        #[case] fills: Vec<(OrderSide, &str, &str)>,
+        #[case] missing_commission: bool,
+        #[case] expected: &str,
+        #[case] expected_reconciliation: AvgPxReconciliation,
+    ) {
+        let missing_commissions = if missing_commission {
+            vec![MissingCommission {
+                execution_id: String::from("exec-missing-commission"),
+                venue_order_id: VenueOrderId::from("PERM-99"),
+            }]
+        } else {
+            Vec::new()
+        };
+        let evidence = FillEvidence {
+            reports: fills
+                .into_iter()
+                .enumerate()
+                .map(|(index, (side, qty, px))| {
+                    create_test_entry_fill(side, qty, px, &format!("T-{index}"), index as u64 + 10)
+                })
+                .collect(),
+            missing_commissions,
+            ..Default::default()
+        };
+        let mut position_reports = vec![create_test_entry_position_report(
+            PositionSide::Long,
+            "7",
+            "229.81",
+        )];
+
+        fill_position_avg_px_from_fills(
+            &mut position_reports,
+            &evidence,
+            &create_test_avg_px_provider(),
+        );
+
+        assert_eq!(
+            position_reports[0].avg_px_open,
+            Some(Decimal::from_str(expected).unwrap())
+        );
+        assert_eq!(
+            position_reports[0].avg_px_open_reconciliation,
+            expected_reconciliation
+        );
     }
 
     // A ZC-like contract: IB prices it in cents (magnifier 100) and its multiplier is 5000
