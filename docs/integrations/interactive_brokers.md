@@ -598,6 +598,12 @@ is 0.01. This lets a cached fill-price average reconcile with IB's commission-in
 even after the entry fills leave the lookback window. Larger differences remain unresolved if recovery
 cannot restore the reported average.
 
+When the window's fills cannot rebuild the lot at all, as for a position opened in an earlier session,
+the report marks the kept average cost `OPENING_ONLY`. It still prices a position opened from flat, but
+startup does not compare it with the cached average, which excludes commissions. The report stays
+`MATCH` when an execution in the window lacks its commission report, because startup prices that
+execution from the average cost.
+
 When the report carries this precision and the cached average matches within that allowance, same-side
 quantity increases and reductions use the cached average as the reconciliation fill price. This
 preserves the cached entry average instead of inferring a price from the small average-cost difference.
