@@ -87,6 +87,29 @@ When driving `SimulatedExchange` directly, schedule expiry processing after that
 or explicitly set `defer_option_settlement` to `false` for immediate settlement. Immediate settlement
 can use an **older underlying price** if an update with the same timestamp has yet to be processed.
 
+### Retiring expired instruments
+
+`SimulatedVenueConfig.retire_expired_instruments` defaults to `false`. When enabled, each expiry timer
+retires the instruments whose expiration has been processed and whose expiration time has passed,
+once the venue holds nothing open for them: no orders, positions, pending fills, queued or inflight
+commands, pending funding or option variation, or spread with them as a leg. An instrument therefore
+retires on a later expiry timer of its venue, and the venue's last expiry is never retired
+automatically. Binary options and futures-style options are never retired.
+
+The exchange drops a retired instrument's matching engine and book and keeps a small entry for it,
+so exchange memory follows the live instruments rather than every instrument the run has seen. The
+cache keeps the definition. Order, fill, position and account events are the same as with the option
+disabled, and what differs is:
+
+- Commands for a retired instrument run on a temporary expired engine built from the cached
+  definition. If that definition was purged or changed outside replay, a command fails with an
+  error naming the instrument and halts the venue until reset.
+- Its market data is checked as its expired engine would check it, then dropped.
+- Book and matching engine queries report it absent, and a spread with it as a leg cannot be added
+  or traded.
+
+Reset rebuilds every retired engine, so the next run trades as without retirement.
+
 ### Command settling
 
 #### Same-cycle commands
