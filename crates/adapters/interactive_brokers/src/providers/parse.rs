@@ -222,6 +222,65 @@ fn last_session_close(details: &ibapi::contracts::ContractDetails) -> Option<&st
     })
 }
 
+/// Returns the instant an option contract expires.
+///
+/// IB states the last trade date in `lastTradeDateOrContractMonth` and the expiration date in
+/// `realExpirationDate`. An option that settles on the opening print of a later day, such as a
+/// VIX option (last trade on Tuesday, settlement on Wednesday's open), has a later expiration
+/// date and expires at the open of its regular session that day. Any other option expires at
+/// its last trade, as does an option whose expiration date is missing or malformed, or listed
+/// as a closed session.
+fn option_expiration_ns(details: &ibapi::contracts::ContractDetails) -> anyhow::Result<UnixNanos> {
+    let last_trade = &details.contract.last_trade_date_or_contract_month;
+    let last_trade_ns = expiry_timestring_to_unix_nanos(last_trade, Some(details))?;
+    let expiration_date = details.real_expiration_date.as_str();
+
+    if details.contract.security_type != SecurityType::Option
+        || !is_ib_date(expiration_date)
+        || last_trade
+            .get(..8)
+            .is_none_or(|last_trade_date| expiration_date <= last_trade_date)
+    {
+        return Ok(last_trade_ns);
+    }
+
+    let Some(open) = liquid_session_open(details, expiration_date) else {
+        return Ok(last_trade_ns);
+    };
+
+    expiry_timestring_to_unix_nanos(
+        &format!("{expiration_date} {}:{}:00", &open[0..2], &open[2..4]),
+        Some(details),
+    )
+}
+
+fn is_ib_date(value: &str) -> bool {
+    value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+// Returns the `HHMM` opening time of the regular session listed for `date`, or of the last
+// listed session that is not closed when IB does not list that far ahead. A `date` listed as
+// closed has no opening time.
+fn liquid_session_open<'a>(
+    details: &'a ibapi::contracts::ContractDetails,
+    date: &str,
+) -> Option<&'a str> {
+    let open = |session: &'a String| {
+        let (start, _) = session.split_once('-')?;
+        let (_, time) = start.split_once(':')?;
+        (time.len() == 4 && time.bytes().all(|byte| byte.is_ascii_digit())).then_some(time)
+    };
+
+    match details
+        .liquid_hours
+        .iter()
+        .find(|session| session.starts_with(date))
+    {
+        Some(session) => open(session),
+        None => details.liquid_hours.iter().rev().find_map(open),
+    }
+}
+
 fn localize_expiry(datetime: DateTime, timezone: &str, expiry: &str) -> anyhow::Result<Timestamp> {
     if timezone.eq_ignore_ascii_case("UTC") || timezone.eq_ignore_ascii_case("Z") {
         return Ok(Offset::UTC.to_timestamp(datetime)?);
@@ -465,7 +524,7 @@ fn parse_option_contract(
     let timestamp = get_atomic_clock_realtime().get_time_ns();
 
     let expiry = &details.contract.last_trade_date_or_contract_month;
-    let expiration_ns = expiry_timestring_to_unix_nanos(expiry, Some(details))
+    let expiration_ns = option_expiration_ns(details)
         .with_context(|| format!("Failed to parse option expiry '{expiry}'"))?;
 
     let activation_ns = activation_from_expiration(expiration_ns);
@@ -1510,5 +1569,136 @@ mod tests {
         assert_eq!(option.underlying(), Some(Ustr::from(expected)));
         assert_eq!(option.id(), instrument_id);
         assert_eq!(option.raw_symbol(), NautilusSymbol::from("EW1F6 P5000"));
+    }
+
+    fn vix_weekly_put_details(
+        security_type: SecurityType,
+        real_expiration_date: &str,
+        liquid_hours: Vec<&str>,
+    ) -> ContractDetails {
+        ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from("VIX"),
+                security_type,
+                exchange: Exchange::from("CBOE"),
+                currency: Currency::from("USD"),
+                local_symbol: String::from("VIXW  260909P00016000"),
+                last_trade_date_or_contract_month: String::from("20260908"),
+                right: Some(OptionRight::Put),
+                strike: 16.0,
+                multiplier: String::from("100"),
+                ..Default::default()
+            },
+            min_tick: 0.01,
+            under_symbol: String::from("VIX"),
+            under_security_type: String::from("IND"),
+            time_zone_id: String::from("US/Central"),
+            last_trade_time: String::from("15:15:00"),
+            liquid_hours: liquid_hours.into_iter().map(String::from).collect(),
+            real_expiration_date: real_expiration_date.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn option_expiration(details: &ContractDetails) -> u64 {
+        let instrument_id = InstrumentId::from("VIXW  260909P00016000.CBOE");
+        let InstrumentAny::OptionContract(option) =
+            parse_ib_contract_to_instrument(details, instrument_id).unwrap()
+        else {
+            panic!("expected option contract");
+        };
+        option.expiration_ns.as_u64()
+    }
+
+    fn timestamp_ns(timestamp: &str) -> u64 {
+        let timestamp = timestamp.parse::<jiff::Timestamp>().unwrap();
+        u64::try_from(timestamp.as_nanosecond()).unwrap()
+    }
+
+    #[rstest]
+    #[case::session_listed(vec!["20260908:0830-20260908:1515", "20260909:0830-20260909:1515"])]
+    #[case::session_not_listed(vec!["20260903:0830-20260903:1515", "20260904:CLOSED"])]
+    fn test_option_expiring_after_last_trade_expires_at_open(#[case] liquid_hours: Vec<&str>) {
+        let details = vix_weekly_put_details(SecurityType::Option, "20260909", liquid_hours);
+
+        assert_eq!(
+            option_expiration(&details),
+            timestamp_ns("2026-09-09T13:30:00Z")
+        );
+    }
+
+    #[rstest]
+    #[case::same_date(SecurityType::Option, "20260908", vec!["20260909:0830-20260909:1515"])]
+    #[case::no_expiration_date(SecurityType::Option, "", vec!["20260909:0830-20260909:1515"])]
+    #[case::no_liquid_hours(SecurityType::Option, "20260909", vec![])]
+    #[case::futures_option(SecurityType::FuturesOption, "20260909", vec!["20260909:0830-20260909:1515"])]
+    #[case::expiration_before_last_trade(SecurityType::Option, "20260907", vec!["20260907:0830-20260907:1515"])]
+    #[case::expiration_date_not_digits(SecurityType::Option, "2026090X", vec!["20260909:0830-20260909:1515"])]
+    #[case::expiration_date_with_time(SecurityType::Option, "20260909 08:30", vec!["20260909:0830-20260909:1515"])]
+    #[case::expiration_session_closed(SecurityType::Option, "20260909", vec!["20260908:0830-20260908:1515", "20260909:CLOSED"])]
+    #[case::malformed_session(SecurityType::Option, "20260909", vec!["20260909:830-20260909:1515"])]
+    fn test_option_expires_at_last_trade(
+        #[case] security_type: SecurityType,
+        #[case] real_expiration_date: &str,
+        #[case] liquid_hours: Vec<&str>,
+    ) {
+        let details = vix_weekly_put_details(security_type, real_expiration_date, liquid_hours);
+
+        assert_eq!(
+            option_expiration(&details),
+            timestamp_ns("2026-09-08T20:15:00Z")
+        );
+    }
+
+    // Last trade and expiration fields as IB Gateway reported them for these contracts, whose
+    // expiration date is their last trade date
+    #[rstest]
+    #[case::spxw(
+        "SPXW  260908C03000000", "IND", "20260908", "15:00:00", "US/Central", vec![],
+        "2026-09-08T20:00:00Z"
+    )]
+    #[case::tlt(
+        "TLT   260911C00078500", "STK", "20260911", "16:15:00", "US/Eastern", vec![],
+        "2026-09-11T20:15:00Z"
+    )]
+    #[case::hyg_without_last_trade_time(
+        "HYG   260925C00073500", "STK", "20260925", "", "US/Eastern",
+        vec!["20260925:0930-20260925:1615"], "2026-09-25T20:15:00Z"
+    )]
+    fn test_option_expiration_from_reported_fields(
+        #[case] local_symbol: &str,
+        #[case] under_security_type: &str,
+        #[case] last_trade_date: &str,
+        #[case] last_trade_time: &str,
+        #[case] time_zone_id: &str,
+        #[case] trading_hours: Vec<&str>,
+        #[case] expected: &str,
+    ) {
+        let under_symbol = local_symbol.split_whitespace().next().unwrap();
+        let real_expiration_date = last_trade_date;
+        let details = ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from(under_symbol),
+                security_type: SecurityType::Option,
+                exchange: Exchange::from("SMART"),
+                currency: Currency::from("USD"),
+                local_symbol: local_symbol.to_string(),
+                last_trade_date_or_contract_month: last_trade_date.to_string(),
+                right: Some(OptionRight::Call),
+                strike: 75.0,
+                multiplier: String::from("100"),
+                ..Default::default()
+            },
+            min_tick: 0.01,
+            under_symbol: under_symbol.to_string(),
+            under_security_type: under_security_type.to_string(),
+            time_zone_id: time_zone_id.to_string(),
+            last_trade_time: last_trade_time.to_string(),
+            trading_hours: trading_hours.into_iter().map(String::from).collect(),
+            real_expiration_date: real_expiration_date.to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(option_expiration(&details), timestamp_ns(expected));
     }
 }
