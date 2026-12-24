@@ -35,6 +35,11 @@ expiring on January 15, 2027. `futures_option_chain_responses.json` qualifies a 
 dated ESH27 contract for the two futures queries, and returns its January futures option. The regression tests
 vary the response sequence to cover missing contracts and interrupted downloads.
 
+`account_responses.json` names synthetic frames that the account tests combine into replays. They
+include the Start API answer, the `PostExpirationExcess` `AccountValue` (206) at two values, and
+`AccountDownloadEnd` (254). They also include `NetLiquidation` summary rows (263) and their ends
+(264) for the first two request IDs, and a 322 error (204) refusing the first.
+
 `chain_and_bar_requests.json` contains the expected outbound protobuf bodies, excluding the message
 ID and length prefix. The replay server checks each body before returning the corresponding response.
 The two AAPL bar pages request 1,200 seconds of one-second trades ending at 12:40 and 12:20 UTC.

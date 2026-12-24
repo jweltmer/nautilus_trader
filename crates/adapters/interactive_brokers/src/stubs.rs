@@ -100,6 +100,33 @@ pub(crate) fn check_ib_request_bodies(exchanges: &mut [IbExchange], scenario: &s
     }
 }
 
+/// `reqAccountUpdates` request bodies: subscribe for DU123, and the cancel.
+pub(crate) const ACCOUNT_UPDATES_SUBSCRIBE: &[u8] = b"\x08\x01\x12\x05DU123";
+pub(crate) const ACCOUNT_UPDATES_CANCEL: &[u8] = &[8, 0];
+
+/// `cancelAccountSummary` request bodies for the first two request IDs.
+pub(crate) const ACCOUNT_SUMMARY_CANCEL_FIRST: &[u8] = &[8, 128, 222, 160, 203, 5];
+pub(crate) const ACCOUNT_SUMMARY_CANCEL_SECOND: &[u8] = &[8, 129, 222, 160, 203, 5];
+
+/// Builds an exchange that answers `request` with the named frames of
+/// `account_responses.json`, checking the request body when given.
+pub(crate) fn account_exchange(
+    request: i32,
+    body: Option<&[u8]>,
+    responses: &[&str],
+) -> IbExchange {
+    let frames: std::collections::HashMap<String, Vec<Vec<u8>>> =
+        serde_json::from_str(include_str!("../test_data/account_responses.json")).unwrap();
+    IbExchange {
+        request_body: body.map(<[u8]>::to_vec),
+        request,
+        responses: responses
+            .iter()
+            .flat_map(|name| frames[*name].clone())
+            .collect(),
+    }
+}
+
 pub(crate) async fn with_ib_replay<R>(
     exchanges: Vec<IbExchange>,
     run: impl AsyncFnOnce(std::sync::Arc<ibapi::Client>) -> R,

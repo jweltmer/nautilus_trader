@@ -538,10 +538,12 @@ Every condition accepts `conjunction="and"` or `"or"`. The default is `"and"`.
 On connect and on each account query, the execution client reads one `reqAccountSummary`
 snapshot for the configured account and maps its tags to typed balances and margins. It then
 reads one `reqAccountUpdates` snapshot for the same account and cancels that stream once IB
-signals the download end. Every raw tag and key from both snapshots lands in `AccountState.info`
-under its IB name, so values IB publishes only on `updateAccountValue` (for example
-`PostExpirationExcess` and `PostExpirationMargin`) are readable from Python alongside the summary
-tags such as `TotalCashValue`. A key reported once per currency keeps the last value IB sends.
+signals the download end. If the download end does not arrive within `request_timeout`, the
+client cancels the `reqAccountUpdates` request and sends no account state for that snapshot. Every
+raw tag and key from both snapshots lands in `AccountState.info` under its IB name, so values IB
+publishes only on `updateAccountValue` (for example `PostExpirationExcess` and
+`PostExpirationMargin`) are readable from Python alongside the summary tags such as
+`TotalCashValue`. A key reported once per currency keeps the last value IB sends.
 
 The account has no base currency by default and keeps one balance per currency. Set `base_currency`
 to the account's base currency, the currency IB reports the summary tags in, for a single-currency
