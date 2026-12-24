@@ -133,6 +133,12 @@ impl PyBacktestEngine {
     /// - `liquidation_cancel_open_orders` (bool, default `True`): if open resting
     ///   orders for the venue should be cancelled before synthetic close-out fills
     ///   are emitted for open positions.
+    ///
+    /// # Instrument retirement
+    ///
+    /// - `retire_expired_instruments` (bool, default `False`): if expired instruments should be
+    ///   retired from the exchange once nothing remains open for them, dropping their matching
+    ///   engines without changing trading outcomes. `reset` rebuilds them.
     #[pyo3(
         name = "add_venue",
         signature = (
@@ -171,6 +177,7 @@ impl PyBacktestEngine {
             liquidation_trigger_ratio = None,
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+            retire_expired_instruments = false,
         )
     )]
     #[expect(
@@ -215,6 +222,7 @@ impl PyBacktestEngine {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        retire_expired_instruments: bool,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> =
             leverages.map_or_default(|m| m.into_iter().collect());
@@ -289,6 +297,7 @@ impl PyBacktestEngine {
             .liquidation_enabled(liquidation_enabled)
             .liquidation_trigger_ratio(liquidation_trigger_ratio.unwrap_or(1.0))
             .liquidation_cancel_open_orders(liquidation_cancel_open_orders)
+            .retire_expired_instruments(retire_expired_instruments)
             .build_simulated(starting_balances, models, modules, use_message_queue)
             .map_err(config_error_to_pyvalue_err)?;
 
@@ -1893,6 +1902,7 @@ mod model_tests {
                     None,
                     true,
                     OrderPriorityResetPolicy::PriceChange,
+                    false,
                 )
                 .unwrap();
 
