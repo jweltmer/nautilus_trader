@@ -34,7 +34,7 @@ use nautilus_model::{
         PositionSide, RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{OrderEventAny, OrderEventType, OrderReleased, order::spec::OrderPendingUpdateSpec},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, TraderId, VenueOrderId},
     instruments::{
         Instrument, InstrumentAny,
         stubs::{
@@ -3307,6 +3307,55 @@ fn assert_l3_queue_synced(engine: &OrderMatchingEngine) {
             );
         }
     }
+}
+
+#[rstest]
+fn test_new_expired_continues_an_expired_engine() {
+    let instrument = InstrumentAny::OptionContract(option_contract_appl());
+    let (mut engine, cache) = get_queue_engine(instrument.clone(), BookType::L1_MBP);
+    let order = |id: &str| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .price(Price::from("1.00"))
+            .quantity(Quantity::from(1))
+            .build()
+    };
+    let venue = instrument.id().venue;
+    let first = engine
+        .ids_generator
+        .get_venue_order_id(&order("O-1"))
+        .unwrap();
+    assert_eq!(first, VenueOrderId::from(format!("{venue}-1-1").as_str()));
+    let trader_id = TraderId::from("TRADER-001");
+    let account_id = AccountId::from("SIM-001");
+
+    let mut expired = OrderMatchingEngine::new_expired(
+        instrument.clone(),
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        OrderMatchingEngineConfig::default(),
+        engine.ids_counters(),
+        Some((trader_id, account_id)),
+    );
+
+    assert!(expired.is_expiration_processed());
+    assert_eq!(expired.ids_counters(), engine.ids_counters());
+    assert_eq!(expired.account_ids.get(&trader_id), Some(&account_id));
+    assert_eq!(
+        expired
+            .ids_generator
+            .get_venue_order_id(&order("O-2"))
+            .unwrap(),
+        VenueOrderId::from(format!("{venue}-1-2").as_str())
+    );
 }
 
 #[rstest]
