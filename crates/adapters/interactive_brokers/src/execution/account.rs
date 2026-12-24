@@ -101,7 +101,35 @@ pub async fn subscribe_account_summary(
     let mut subscription = open_account_summary(client, ib_account).await?;
     let mut accumulator = AccountSummaryAccumulator::default();
     read_account_summary_cycle(&mut subscription, ib_account, &mut accumulator, None).await;
-    account_snapshot(client, ib_account, &accumulator).await
+    let never_canceled = CancellationToken::new();
+    account_snapshot(client, ib_account, &accumulator, None, &never_canceled).await
+}
+
+/// Reads one account summary download and its `reqAccountUpdates` snapshot within `timeout`.
+///
+/// Each request's cancel is awaited when it ends, on every path, rather than sent later from a
+/// dropped handle.
+pub(crate) async fn query_account_summary(
+    client: &Arc<Client>,
+    ib_account: Ustr,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> anyhow::Result<AccountSnapshot> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut subscription =
+        tokio::time::timeout_at(deadline, request_account_summary(client, ib_account))
+            .await
+            .context("Timeout subscribing to account summary")??;
+    let mut accumulator = AccountSummaryAccumulator::default();
+    let mut rows = (&mut subscription).filter_data();
+    let cycle = read_account_summary_cycle(&mut rows, ib_account, &mut accumulator, None);
+    let read = tokio::time::timeout_at(deadline, cycle).await;
+    subscription.cancel().await;
+
+    if !read.context("Timeout waiting for account summary")? {
+        anyhow::bail!("Account summary ended before its end marker");
+    }
+    account_snapshot(client, ib_account, &accumulator, Some(deadline), cancel).await
 }
 
 /// Subscribe to account summary, deliver the first snapshot, and keep the subscription open.
@@ -126,11 +154,22 @@ where
     let mut subscription = open_account_summary(client, ib_account).await?;
     let mut accumulator = AccountSummaryAccumulator::default();
     read_account_summary_cycle(&mut subscription, ib_account, &mut accumulator, None).await;
-    on_snapshot(account_snapshot(client, ib_account, &accumulator).await?);
+    let cancel = session_tasks.cancellation_token();
+    let deadline = tokio::time::Instant::now() + request_timeout;
+    on_snapshot(account_snapshot(client, ib_account, &accumulator, Some(deadline), &cancel).await?);
 
     let snapshot_client = Arc::clone(client);
+    let snapshot_cancel = cancel.clone();
     let build_snapshot = async move |accumulator: &AccountSummaryAccumulator| {
-        account_snapshot(&snapshot_client, ib_account, accumulator).await
+        let deadline = tokio::time::Instant::now() + request_timeout;
+        account_snapshot(
+            &snapshot_client,
+            ib_account,
+            accumulator,
+            Some(deadline),
+            &snapshot_cancel,
+        )
+        .await
     };
     let open_client = Arc::clone(client);
     let open = move || {
@@ -141,7 +180,6 @@ where
                 .context("Timeout subscribing to account summary")?
         }
     };
-    let cancel = session_tasks.cancellation_token();
 
     let future = async move {
         run_account_summary_stream(
@@ -204,10 +242,13 @@ async fn run_account_summary_stream<S, O, F, T>(
 
             quiet = Some(ACCOUNT_SUMMARY_QUIET);
 
-            let snapshot = tokio::select! {
-                () = cancel.cancelled() => return,
-                snapshot = build_snapshot(&accumulator) => snapshot,
-            };
+            // Not raced against `cancel`, which would drop the snapshot's account updates request
+            // mid-cancel. The snapshot watches `cancel` itself and is bounded by the timeout.
+            let snapshot = build_snapshot(&accumulator).await;
+
+            if cancel.is_cancelled() {
+                return;
+            }
 
             match snapshot {
                 Ok(snapshot) => on_snapshot(snapshot),
@@ -261,6 +302,15 @@ async fn open_account_summary(
     client: &Arc<Client>,
     ib_account: Ustr,
 ) -> anyhow::Result<AccountSummaryStream> {
+    Ok(request_account_summary(client, ib_account)
+        .await?
+        .filter_data())
+}
+
+async fn request_account_summary(
+    client: &Arc<Client>,
+    ib_account: Ustr,
+) -> anyhow::Result<Subscription<AccountSummaryResult>> {
     // Request key account summary tags (includes TotalCashValue to match Python account summary info dict).
     let tags = &[
         AccountSummaryTags::NET_LIQUIDATION,
@@ -283,7 +333,7 @@ async fn open_account_summary(
 
     tracing::debug!("Subscribed to account summary for account: {}", ib_account);
 
-    Ok(subscription.filter_data())
+    Ok(subscription)
 }
 
 // Folds summary rows into the accumulator until the API sends AccountSummaryResult::End, so
@@ -354,11 +404,18 @@ async fn account_snapshot(
     client: &Arc<Client>,
     ib_account: Ustr,
     accumulator: &AccountSummaryAccumulator,
+    deadline: Option<tokio::time::Instant>,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<AccountSnapshot> {
     let mut info = accumulator.info.clone();
 
-    if let Err(e) = merge_account_updates_snapshot(client, ib_account.as_str(), &mut info).await {
-        tracing::warn!("Failed to collect account updates: {}", e);
+    match merge_account_updates_snapshot(client, ib_account.as_str(), &mut info, deadline, cancel)
+        .await
+    {
+        Ok(UpdatesDownload::Ended) => {}
+        Ok(UpdatesDownload::TimedOut) => anyhow::bail!("Timeout waiting for account updates"),
+        Ok(UpdatesDownload::Canceled) => anyhow::bail!("Account updates download canceled"),
+        Err(e) => tracing::warn!("Failed to collect account updates: {}", e),
     }
 
     let balances = finalize_account_summary_balances(accumulator.balances.clone())?;
@@ -382,34 +439,65 @@ async fn account_snapshot(
     ))
 }
 
+enum UpdatesDownload {
+    Ended,
+    TimedOut,
+    Canceled,
+}
+
 // Drains one `reqAccountUpdates` snapshot into `info`, keyed by the raw IB key like the
-// summary tags. Dropping the subscription sends the cancel, so no stream stays open.
+// summary tags, until the download ends, `deadline` passes, or `cancel` fires.
+//
+// The cancel is then awaited, and not raced against `cancel`. ibapi shares one subscription
+// between its handles and writes the cancel only when the last live handle ends. A handle left
+// waiting would keep every later handle's cancel withheld. ibapi also does not retry a cancel
+// that was interrupted once started when the handle drops.
 async fn merge_account_updates_snapshot(
     client: &Arc<Client>,
     raw_account_id: &str,
     info: &mut IndexMap<String, serde_json::Value>,
-) -> anyhow::Result<()> {
+    deadline: Option<tokio::time::Instant>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<UpdatesDownload> {
     let account = IbAccountId(raw_account_id.to_string());
-    let subscription = client
+    let mut subscription = client
         .account_updates(&account)
         .await
         .context("Failed to subscribe to account updates")?;
-    let mut subscription = subscription.filter_data();
+    let download = async {
+        let mut updates = (&mut subscription).filter_data();
 
-    while let Some(result) = subscription.next().await {
-        match result {
-            Ok(AccountUpdate::AccountValue(value)) => {
-                merge_account_value(info, raw_account_id, &value);
-            }
-            Ok(AccountUpdate::End) => break,
-            Ok(AccountUpdate::PortfolioValue(_) | AccountUpdate::UpdateTime(_)) => {}
-            Err(e) => {
-                tracing::warn!("Error receiving account updates: {}", e);
+        while let Some(result) = updates.next().await {
+            match result {
+                Ok(AccountUpdate::AccountValue(value)) => {
+                    merge_account_value(info, raw_account_id, &value);
+                }
+                Ok(AccountUpdate::End) => break,
+                Ok(AccountUpdate::PortfolioValue(_) | AccountUpdate::UpdateTime(_)) => {}
+                Err(e) => {
+                    tracing::warn!("Error receiving account updates: {}", e);
+                }
             }
         }
-    }
+    };
+    let outcome = tokio::select! {
+        () = cancel.cancelled() => UpdatesDownload::Canceled,
+        outcome = async {
+            match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, download).await {
+                    Ok(()) => UpdatesDownload::Ended,
+                    Err(_) => UpdatesDownload::TimedOut,
+                },
+                None => {
+                    download.await;
+                    UpdatesDownload::Ended
+                }
+            }
+        } => outcome,
+    };
 
-    Ok(())
+    subscription.cancel().await;
+    Ok(outcome)
 }
 
 fn merge_account_value(
@@ -945,6 +1033,7 @@ mod tests {
     };
     use indexmap::IndexMap;
     use nautilus_core::Params;
+    use nautilus_live::task::TaskGroup;
     use nautilus_model::{
         identifiers::AccountId,
         types::{AccountBalance, Currency, MarginBalance, Money},
@@ -957,10 +1046,16 @@ mod tests {
         ACCOUNT_SUMMARY_QUIET, AccountSummaryAccumulator, AccountSummaryTags,
         check_external_position_change, create_position_tracker, finalize_account_summary_balances,
         ib_account_code, merge_account_summary_balance, merge_account_summary_margin,
-        merge_account_value, parse_currency, read_account_summary_cycle, record_own_fill,
-        run_account_summary_stream,
+        merge_account_value, parse_currency, query_account_summary, read_account_summary_cycle,
+        record_own_fill, run_account_summary_stream, stream_account_summary,
     };
-    use crate::execution::updates::RebindDelays;
+    use crate::{
+        execution::updates::RebindDelays,
+        stubs::{
+            ACCOUNT_SUMMARY_CANCEL_FIRST, ACCOUNT_UPDATES_CANCEL, ACCOUNT_UPDATES_SUBSCRIBE,
+            IbExchange, account_exchange, with_ib_replay,
+        },
+    };
 
     fn margin_summary(tag: &str, value: &str, currency: &str) -> AccountSummary {
         AccountSummary {
@@ -1598,5 +1693,139 @@ mod tests {
         );
 
         assert!(open_calls >= 3, "open_calls = {open_calls}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_account_summary_stream_cancels_an_unfinished_updates_download() {
+        let exchanges = vec![
+            account_exchange(271, None, &["start"]),
+            account_exchange(262, None, &["summary_first"]),
+            account_exchange(
+                206,
+                Some(ACCOUNT_UPDATES_SUBSCRIBE),
+                &["excess", "download_end"],
+            ),
+            account_exchange(
+                206,
+                Some(ACCOUNT_UPDATES_CANCEL),
+                &["summary_first_refreshed"],
+            ),
+            // This download never ends, so the replay sends the next refresh only once the
+            // snapshot gives up on it and cancels its request
+            account_exchange(206, Some(ACCOUNT_UPDATES_SUBSCRIBE), &["excess"]),
+            account_exchange(
+                206,
+                Some(ACCOUNT_UPDATES_CANCEL),
+                &["summary_first_refreshed_again"],
+            ),
+            account_exchange(
+                206,
+                Some(ACCOUNT_UPDATES_SUBSCRIBE),
+                &["excess_refreshed", "download_end"],
+            ),
+            account_exchange(206, Some(ACCOUNT_UPDATES_CANCEL), &[]),
+        ];
+
+        let infos = with_ib_replay(exchanges, async |client| {
+            let tasks = TaskGroup::new();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            stream_account_summary(
+                &client,
+                ustr::Ustr::from("DU123"),
+                Duration::from_secs(1),
+                &tasks,
+                move |snapshot| tx.send(snapshot.2.unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let infos = [rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+            tasks.cancellation_token().cancel();
+            infos
+        })
+        .await;
+
+        // The refresh whose download never ended delivers no snapshot
+        let [first, after_timeout] = infos;
+        assert_eq!(first.get_str("NetLiquidation"), Some("1000.50"));
+        assert_eq!(first.get_str("PostExpirationExcess"), Some("-326492.00"));
+        assert_eq!(after_timeout.get_str("NetLiquidation"), Some("1003.50"));
+        assert_eq!(
+            after_timeout.get_str("PostExpirationExcess"),
+            Some("-1000.00")
+        );
+    }
+
+    // Each scenario ends with the request the query must cancel. `with_ib_replay` disconnects
+    // when the query returns, so a cancel left to a dropped handle never reaches the replay.
+    #[rstest]
+    #[case::summary_never_ends(
+        vec![
+            account_exchange(262, None, &["summary_first_without_end"]),
+            account_exchange(263, Some(ACCOUNT_SUMMARY_CANCEL_FIRST), &[]),
+        ],
+        Duration::from_millis(100),
+        "Timeout waiting for account summary: deadline has elapsed",
+    )]
+    #[case::summary_refused(
+        vec![account_exchange(262, None, &["summary_first_refused"])],
+        Duration::from_secs(5),
+        "Account summary ended before its end marker",
+    )]
+    #[case::download_never_ends(
+        vec![
+            account_exchange(262, None, &["summary_first"]),
+            account_exchange(263, Some(ACCOUNT_SUMMARY_CANCEL_FIRST), &[]),
+            account_exchange(206, Some(ACCOUNT_UPDATES_SUBSCRIBE), &["excess"]),
+            account_exchange(206, Some(ACCOUNT_UPDATES_CANCEL), &[]),
+        ],
+        Duration::from_secs(1),
+        "Timeout waiting for account updates",
+    )]
+    #[tokio::test]
+    async fn test_account_query_cancels_its_requests_when_it_fails(
+        #[case] exchanges: Vec<IbExchange>,
+        #[case] timeout: Duration,
+        #[case] expected: &str,
+    ) {
+        let exchanges = std::iter::once(account_exchange(271, None, &["start"]))
+            .chain(exchanges)
+            .collect();
+
+        let result = with_ib_replay(exchanges, async |client| {
+            let cancel = CancellationToken::new();
+            query_account_summary(&client, ustr::Ustr::from("DU123"), timeout, &cancel).await
+        })
+        .await;
+
+        assert_eq!(format!("{:#}", result.unwrap_err()), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_account_query_cancels_its_requests_when_it_completes() {
+        let exchanges = vec![
+            account_exchange(271, None, &["start"]),
+            account_exchange(262, None, &["summary_first"]),
+            account_exchange(263, Some(ACCOUNT_SUMMARY_CANCEL_FIRST), &[]),
+            account_exchange(
+                206,
+                Some(ACCOUNT_UPDATES_SUBSCRIBE),
+                &["excess", "download_end"],
+            ),
+            account_exchange(206, Some(ACCOUNT_UPDATES_CANCEL), &[]),
+        ];
+
+        let result = with_ib_replay(exchanges, async |client| {
+            let cancel = CancellationToken::new();
+            let timeout = Duration::from_secs(5);
+            query_account_summary(&client, ustr::Ustr::from("DU123"), timeout, &cancel).await
+        })
+        .await;
+
+        let (balances, _, info) = result.unwrap();
+        let info = info.unwrap();
+        assert_eq!(balances[0].total.as_decimal(), Decimal::new(100_050, 2));
+        assert_eq!(info.get_str("PostExpirationExcess"), Some("-326492.00"));
     }
 }

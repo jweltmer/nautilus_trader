@@ -61,7 +61,10 @@ use ustr::Ustr;
 
 use super::*;
 use crate::{
-    common::consts::{IB_CLIENT_ID, IB_VENUE},
+    common::{
+        consts::{IB_CLIENT_ID, IB_VENUE},
+        shared_client::get_or_connect,
+    },
     config::InteractiveBrokersInstrumentProviderConfig,
     execution::{
         account::check_external_position_change,
@@ -69,7 +72,10 @@ use crate::{
         reports::FillReportCollector,
         updates::{OrderUpdateLoopOutcome, RebindDelays},
     },
-    stubs::ChannelSubscription,
+    stubs::{
+        ACCOUNT_SUMMARY_CANCEL_FIRST, ACCOUNT_SUMMARY_CANCEL_SECOND, ACCOUNT_UPDATES_CANCEL,
+        ACCOUNT_UPDATES_SUBSCRIBE, ChannelSubscription, account_exchange, serve_ib_exchanges,
+    },
 };
 
 const NATIVE_CLIENT_ID: i32 = 1;
@@ -6673,6 +6679,87 @@ fn test_account_state_sender_delivers_from_worker_thread() {
             assert_eq!(state.account_id, AccountId::from("IB-001"));
             assert_eq!(state.balances, balances);
             assert!(state.is_reported);
+        }
+        other => panic!("expected account state, was {other:?}"),
+    }
+}
+
+// The query's summary request is canceled before its account updates download, and a download
+// that never ends is canceled at the request timeout before the next query starts
+#[rstest]
+#[tokio::test]
+async fn test_account_state_sender_delivers_the_query_after_an_unfinished_download() {
+    let exchanges = vec![
+        account_exchange(271, None, &["start"]),
+        account_exchange(262, None, &["summary_first"]),
+        account_exchange(263, Some(ACCOUNT_SUMMARY_CANCEL_FIRST), &[]),
+        account_exchange(206, Some(ACCOUNT_UPDATES_SUBSCRIBE), &["excess"]),
+        account_exchange(206, Some(ACCOUNT_UPDATES_CANCEL), &[]),
+        account_exchange(262, None, &["summary_second"]),
+        account_exchange(263, Some(ACCOUNT_SUMMARY_CANCEL_SECOND), &[]),
+        account_exchange(
+            206,
+            Some(ACCOUNT_UPDATES_SUBSCRIBE),
+            &["excess_refreshed", "download_end"],
+        ),
+        account_exchange(206, Some(ACCOUNT_UPDATES_CANCEL), &[]),
+    ];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = serve_ib_exchanges(listener, exchanges, done_rx);
+    let (mut client, mut rx, _cache) = create_test_execution_client();
+    client.ib_account = Ustr::from("DU123");
+    client.config.request_timeout = 1;
+    let query = || {
+        QueryAccount::new(
+            TraderId::from("TESTER-001"),
+            Some(*IB_CLIENT_ID),
+            AccountId::from("IB-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+    let queries = async {
+        client.ib_client = Some(get_or_connect("127.0.0.1", port, 7, 5, None).await.unwrap());
+        client.query_account(query()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.pending_tasks.all_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("account query never finished");
+        let timed_out = rx.try_recv();
+
+        client.query_account(query()).unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        client.ib_client = None;
+        done_tx.send(()).unwrap();
+        (timed_out, answered)
+    };
+
+    let ((timed_out, answered), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(queries, server)
+    })
+    .await
+    .unwrap();
+
+    assert!(timed_out.is_err(), "timed-out query sent {timed_out:?}");
+
+    match answered {
+        ExecutionEvent::Account(state) => {
+            assert_eq!(state.balances[0].total.as_decimal(), dec!(1002.50));
+            assert_eq!(
+                state.info.unwrap().get_str("PostExpirationExcess"),
+                Some("-1000.00")
+            );
         }
         other => panic!("expected account state, was {other:?}"),
     }
