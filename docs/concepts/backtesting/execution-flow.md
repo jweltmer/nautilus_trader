@@ -95,6 +95,7 @@ once the venue holds nothing open for them: no orders, positions, pending fills,
 commands, pending funding or option variation, or spread with them as a leg. An instrument therefore
 retires on a later expiry timer of its venue, and the venue's last expiry is never retired
 automatically. Binary options and futures-style options are never retired.
+`BacktestEngine.retire_instrument` retires one instrument explicitly under the same conditions.
 
 The exchange drops a retired instrument's matching engine and book and keeps a small entry for it,
 so exchange memory follows the live instruments rather than every instrument the run has seen. The
