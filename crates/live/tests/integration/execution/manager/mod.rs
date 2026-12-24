@@ -91,7 +91,7 @@ use nautilus_model::{
         Instrument, InstrumentAny,
         stubs::{
             binary_option, btcusd_bybit, crypto_perpetual_ethusdt, currency_pair_btcusdt,
-            equity_aapl,
+            equity_aapl, option_contract_appl,
         },
     },
     orders::{
@@ -720,6 +720,7 @@ struct MockExecutionClient {
     uncovered_instrument_ids: IndexSet<InstrumentId>,
     retain_unresolved_submissions: bool,
     requires_authoritative_fills: bool,
+    delivers_option_expirations: bool,
     client_id: ClientId,
     account_id: AccountId,
     venue: Venue,
@@ -747,6 +748,7 @@ impl MockExecutionClient {
             uncovered_instrument_ids: IndexSet::new(),
             retain_unresolved_submissions: false,
             requires_authoritative_fills: false,
+            delivers_option_expirations: false,
             order_venue_ids: IndexMap::new(),
             client_id: test_client_id(),
             account_id: test_account_id(),
@@ -775,6 +777,7 @@ impl MockExecutionClient {
             uncovered_instrument_ids: IndexSet::new(),
             retain_unresolved_submissions: false,
             requires_authoritative_fills: false,
+            delivers_option_expirations: false,
             order_venue_ids: IndexMap::new(),
             client_id,
             account_id: test_account_id(),
@@ -803,6 +806,7 @@ impl MockExecutionClient {
             uncovered_instrument_ids: IndexSet::new(),
             retain_unresolved_submissions: false,
             requires_authoritative_fills: false,
+            delivers_option_expirations: false,
             order_venue_ids: IndexMap::new(),
             client_id,
             account_id: test_account_id(),
@@ -837,6 +841,11 @@ impl MockExecutionClient {
 
     fn with_account_id(mut self, account_id: AccountId) -> Self {
         self.account_id = account_id;
+        self
+    }
+
+    fn with_option_deliveries(mut self, delivers: bool) -> Self {
+        self.delivers_option_expirations = delivers;
         self
     }
 
@@ -881,6 +890,10 @@ impl MockExecutionClient {
 impl ExecutionClient for MockExecutionClient {
     fn requires_authoritative_fills(&self) -> bool {
         self.requires_authoritative_fills
+    }
+
+    fn delivers_option_expirations(&self) -> bool {
+        self.delivers_option_expirations
     }
 
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {

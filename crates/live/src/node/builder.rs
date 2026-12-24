@@ -613,6 +613,10 @@ impl LiveNodeBuilder {
                 client.account_id(),
                 client.position_reconciliation_tolerance(),
             );
+
+            if client.delivers_option_expirations() {
+                exec_manager.add_option_delivery_account(client.account_id());
+            }
         }
 
         let mut node = LiveNode::from_parts(

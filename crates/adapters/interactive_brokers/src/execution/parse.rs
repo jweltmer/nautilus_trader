@@ -154,6 +154,42 @@ pub(crate) struct FillEvidence {
     pub(crate) missing_instruments: AHashSet<InstrumentId>,
     /// Executions within the request's filters that arrived without a commission report.
     pub(crate) missing_commissions: Vec<MissingCommission>,
+    /// Option exercises, assignments, lapses and expirations IB booked as executions, which are
+    /// not fills.
+    pub(crate) option_expirations: Vec<OptionExpiration>,
+}
+
+/// An option position IB closed at exercise, assignment, lapse or expiration, from the
+/// execution it booked for it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OptionExpiration {
+    pub(crate) execution_id: String,
+    pub(crate) instrument_id: InstrumentId,
+    /// The quantity the execution closed: positive for a long option.
+    pub(crate) signed_qty: Decimal,
+    /// When IB booked the execution.
+    pub(crate) ts_event: UnixNanos,
+    /// Whether IB booked it as a lapse or expiration rather than an exercise or assignment.
+    pub(crate) lapsed: bool,
+}
+
+/// Returns the signed quantity an option exercise or lapse execution closed, selling closing a
+/// long, or `None` if its quantity is not positive.
+pub(crate) fn option_expiration_qty(exec_data: &ibapi::orders::ExecutionData) -> Option<Decimal> {
+    let shares = Decimal::from_f64_retain(exec_data.execution.shares)
+        .filter(|shares| *shares > Decimal::ZERO)?;
+    Some(match exec_data.execution.side {
+        ibapi::orders::ExecutionSide::Sold => shares,
+        ibapi::orders::ExecutionSide::Bought => -shares,
+    })
+}
+
+/// Returns whether IB booked an option execution as a lapse or expiration.
+pub(crate) fn is_option_lapse(exec_data: &ibapi::orders::ExecutionData) -> bool {
+    matches!(
+        exec_data.execution.option_exercise_type,
+        OptionExerciseType::Lapse | OptionExerciseType::Expired
+    )
 }
 
 /// An execution IB sent without its commission report, so its fill could not be reported.
@@ -1469,6 +1505,7 @@ mod tests {
             missing_all,
             missing_instruments: missing_instruments.into_iter().collect(),
             missing_commissions: Vec::new(),
+            option_expirations: Vec::new(),
         };
 
         let avg_px_open = rebuild_avg_px_open(

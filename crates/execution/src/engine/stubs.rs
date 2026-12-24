@@ -69,6 +69,7 @@ pub struct StubExecutionClient {
     registered_external_order_ids: Rc<RefCell<Vec<ClientOrderId>>>,
     handles_all_order_venues: bool,
     settles_contract_expirations: bool,
+    delivers_option_expirations: bool,
     allows_reconciliation_overfill: bool,
     submit_order_error: Option<String>,
     submit_order_list_error: Option<String>,
@@ -105,6 +106,7 @@ impl StubExecutionClient {
             registered_external_order_ids: Rc::new(RefCell::new(Vec::new())),
             handles_all_order_venues: false,
             settles_contract_expirations: false,
+            delivers_option_expirations: false,
             allows_reconciliation_overfill: false,
             submit_order_error: None,
             submit_order_list_error: None,
@@ -148,6 +150,13 @@ impl StubExecutionClient {
     #[must_use]
     pub fn with_settles_contract_expirations(mut self) -> Self {
         self.settles_contract_expirations = true;
+        self
+    }
+
+    /// Configures this stub as a client that reports option expiration deliveries.
+    #[must_use]
+    pub fn with_delivers_option_expirations(mut self) -> Self {
+        self.delivers_option_expirations = true;
         self
     }
 
@@ -258,6 +267,10 @@ impl ExecutionClient for StubExecutionClient {
 
     fn settles_contract_expirations(&self) -> bool {
         self.settles_contract_expirations
+    }
+
+    fn delivers_option_expirations(&self) -> bool {
+        self.delivers_option_expirations
     }
 
     fn allows_reconciliation_overfill(&self, _order: &OrderAny, _report: &FillReport) -> bool {

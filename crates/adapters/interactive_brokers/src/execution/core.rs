@@ -41,7 +41,6 @@ pub(super) use ibapi::{
     prelude::{StreamExt, SubscriptionItemStreamExt},
     subscriptions::SubscriptionItem,
 };
-use nautilus_common::msgbus::{InstrumentSubscription, TypedHandler};
 pub(super) use nautilus_common::{
     cache::{Cache, fifo::FifoCacheMap},
     clients::{ExecutionClient, ExecutionReportTask},
@@ -61,6 +60,12 @@ pub(super) use nautilus_common::{
             SubmitOrder, SubmitOrderList,
         },
     },
+};
+use nautilus_common::{
+    live::timer::LiveTimer,
+    msgbus::{InstrumentSubscription, TypedHandler},
+    runner::try_get_time_event_sender,
+    timer::TimeEventCallback,
 };
 pub(super) use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
@@ -111,6 +116,7 @@ pub(super) use super::{
     transform::nautilus_order_to_ib_order,
 };
 use super::{
+    delivery::{OptionDeliveryReporter, expired_options},
     incarnations::OrderIncarnationGroup,
     parse::{FillEvidence, parse_order_data_to_report},
 };
@@ -129,6 +135,7 @@ pub(super) const DENIAL_ORDER_LIST_INVALID: &str = "ORDER_LIST_INVALID";
 pub(super) const DENIAL_ORDER_LIST_SIBLING_SUBMIT_FAILED: &str = "ORDER_LIST_SIBLING_SUBMIT_FAILED";
 pub(super) const DENIAL_TRAILING_OFFSET_TYPE_UNSUPPORTED: &str = "UNSUPPORTED_TRAILING_OFFSET_TYPE";
 const ORDER_ID_PARTITION_SIZE: i32 = 1_000_000;
+const OPTION_DELIVERY_INTERVAL_SECS: u64 = 30;
 
 pub(super) fn coded_denial_reason(code: &str, detail: &str) -> String {
     format!("{code}: {detail}")
@@ -172,6 +179,8 @@ pub struct InteractiveBrokersExecutionClient {
     pub(super) pending_execution_cache: Arc<Mutex<PendingExecutionCache>>,
     /// Position tracker for detecting external position changes (e.g., option exercises).
     pub(super) position_tracker: PositionTracker,
+    /// Timer that checks expired option positions for IB's delivery.
+    delivery_timer: Option<LiveTimer>,
 }
 
 pub(super) type CommissionCache = FifoCacheMap<String, (f64, String), 10_000>;
@@ -518,6 +527,7 @@ impl InteractiveBrokersExecutionClient {
             commission_cache: Arc::new(Mutex::new(CommissionCache::new())),
             pending_execution_cache: Arc::new(Mutex::new(PendingExecutionCache::new())),
             position_tracker: create_position_tracker(),
+            delivery_timer: None,
         })
     }
 
@@ -1001,7 +1011,74 @@ impl InteractiveBrokersExecutionClient {
         Ok(())
     }
 
+    // IB reports neither an execution nor a payout for an option it delivers at expiration, so
+    // the client checks held expired options against account snapshots on a timer
+    pub(super) fn start_delivery_timer(&mut self, client: Arc<Client>) -> anyhow::Result<()> {
+        self.stop_delivery_timer();
+
+        let Some(time_sender) = try_get_time_event_sender() else {
+            return Ok(());
+        };
+
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let core = self.core.clone();
+        let callback = TimeEventCallback::RustLocal(std::rc::Rc::new(move |_| {
+            if sender.capacity() == 0 {
+                return;
+            }
+
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let options = expired_options(&core.cache(), core.account_id, now);
+            if !options.is_empty() {
+                let _ = sender.try_send((now, options));
+            }
+        }));
+
+        let request_timeout = Duration::from_secs(self.config.request_timeout);
+        let report_client = IbReportClient::new(
+            Arc::clone(&client),
+            IbReportContext::new(Arc::clone(&self.instrument_provider), self.core.account_id),
+            self.ib_account,
+            request_timeout,
+        );
+        let reporter = OptionDeliveryReporter::new(
+            client,
+            report_client,
+            Arc::clone(&self.instrument_provider),
+            self.core.client_id,
+            self.core.account_id,
+            request_timeout,
+        );
+        self.session_tasks
+            .spawn(reporter.run(receiver, get_exec_event_sender()))?;
+
+        let timer_name = format!("ib-option-delivery-{}", self.core.client_id);
+        let interval = std::num::NonZeroU64::new(
+            DurationNanos::from_secs(OPTION_DELIVERY_INTERVAL_SECS).as_u64(),
+        )
+        .expect("nonzero interval");
+        let mut timer = LiveTimer::new(
+            timer_name.as_str().into(),
+            interval,
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            callback,
+            false,
+            Some(time_sender),
+        );
+        timer.start();
+        self.delivery_timer = Some(timer);
+        Ok(())
+    }
+
+    pub(super) fn stop_delivery_timer(&mut self) {
+        if let Some(mut timer) = self.delivery_timer.take() {
+            timer.cancel();
+        }
+    }
+
     async fn teardown_partial_connect(&mut self) -> anyhow::Result<()> {
+        self.stop_delivery_timer();
         self.begin_task_shutdown();
         self.ib_client = None;
         let tasks_result = self.finish_tasks().await;
@@ -1064,6 +1141,10 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             .has_position_report_coverage(instrument_id)
     }
 
+    fn delivers_option_expirations(&self) -> bool {
+        true
+    }
+
     fn on_instrument(&mut self, instrument: InstrumentAny) {
         self.instrument_provider
             .update_cached_instrument(instrument);
@@ -1111,7 +1192,13 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
+        self.stop_delivery_timer();
         self.begin_task_shutdown();
+        Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.stop_delivery_timer();
         Ok(())
     }
 
@@ -1204,6 +1291,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             return Ok(());
         }
 
+        self.stop_delivery_timer();
         self.prepare_task_groups().await?;
         let setup_guard =
             TaskGroupGuard::new(&[&self.session_tasks, &self.pending_tasks], move || {});
@@ -1381,6 +1469,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                 tracing::warn!("Failed to subscribe to positions: {}", e);
             }
         }
+
+        self.start_delivery_timer(Arc::clone(&client))?;
 
         Ok::<(), anyhow::Error>(())
         }

@@ -209,6 +209,17 @@ pub trait ExecutionClient {
         false
     }
 
+    /// Returns whether this client reports the delivery of expired option contracts in its
+    /// account as `OptionDelivery` evidence on an execution mass status.
+    ///
+    /// When true, reconciliation leaves an expired `OptionContract` position in this client's
+    /// account open for that evidence, rather than closing it against an absent position
+    /// report, and the execution engine settles the deliveries this client reports. Defaults
+    /// to `false`.
+    fn delivers_option_expirations(&self) -> bool {
+        false
+    }
+
     /// Generates and publishes the account state event.
     ///
     /// Implementations may publish synchronously. Callers must release shared state borrows,

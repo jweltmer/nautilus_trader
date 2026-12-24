@@ -27,6 +27,7 @@ use nautilus_common::{
     clock::VirtualClock,
     live::{runner::replace_exec_event_sender, sender::EventSender},
     msgbus::{publish_instrument, switchboard::get_instrument_topic},
+    runner::{TimeEventMessage, TimeEventSender, replace_time_event_sender},
 };
 use nautilus_core::Params;
 use nautilus_execution::engine::ExecutionEngine;
@@ -65,7 +66,7 @@ use crate::{
     config::InteractiveBrokersInstrumentProviderConfig,
     execution::{
         account::check_external_position_change,
-        parse::{FillEvidence, MissingCommission},
+        parse::{FillEvidence, MissingCommission, OptionExpiration},
         reports::FillReportCollector,
         updates::{OrderUpdateLoopOutcome, RebindDelays},
     },
@@ -562,6 +563,55 @@ fn stop_cancels_execution_lifecycle_and_aborts_tracked_tasks() {
     assert!(!client.pending_tasks.is_open());
     assert!(!client.session_established.load(Ordering::Relaxed));
     assert!(!client.core.session_established());
+}
+
+#[derive(Debug)]
+struct DiscardTimeEvents;
+
+impl TimeEventSender for DiscardTimeEvents {
+    fn send(&self, _message: TimeEventMessage) {}
+}
+
+#[rstest]
+#[case::stop(false)]
+#[case::reset(true)]
+#[tokio::test]
+async fn delivery_timer_is_cancelled_with_the_client(#[case] reset: bool) {
+    let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
+        "../../../test_data/historical_bar_responses.json"
+    ))
+    .unwrap();
+    exchanges.truncate(1); // Start API
+    replace_time_event_sender(Arc::new(DiscardTimeEvents));
+    let (mut client, _receiver, _cache) = create_test_execution_client();
+
+    crate::stubs::with_ib_replay(exchanges, async |ib| {
+        client.start_delivery_timer(ib).unwrap();
+
+        assert!(
+            client
+                .delivery_timer
+                .as_ref()
+                .is_some_and(|timer| !timer.is_expired())
+        );
+        assert!(!client.session_tasks.is_empty());
+
+        if reset {
+            ExecutionClient::reset(&mut client).unwrap();
+        } else {
+            ExecutionClient::stop(&mut client).unwrap();
+        }
+
+        assert!(client.delivery_timer.is_none());
+    })
+    .await;
+}
+
+#[rstest]
+fn delivers_option_expirations() {
+    let (client, _receiver, _cache) = create_test_execution_client();
+
+    assert!(client.delivers_option_expirations());
 }
 
 #[rstest]
@@ -2490,6 +2540,67 @@ async fn execution_data_records_own_fill_before_commission_report(
         check_external_position_change(&position_tracker, contract_id, Decimal::from(2)).await,
         expected_external_change
     );
+}
+
+// An expired option's exercise or lapse execution is neither emitted nor buffered to wait for a
+// commission, and the position stream still sees its quantity change as external. An exercise
+// or assignment before expiration stays on the fill path
+#[rstest]
+#[case::expired(OptionExerciseType::Expired, false, false)]
+#[case::assigned_at_expiration(OptionExerciseType::Assigned, false, false)]
+#[case::assigned_before_expiration(OptionExerciseType::Assigned, true, true)]
+#[tokio::test]
+async fn option_exercise_or_lapse_execution_is_not_buffered_as_a_fill_once_expired(
+    #[case] option_exercise_type: OptionExerciseType,
+    #[case] before_expiration: bool,
+    #[case] expected_buffered: bool,
+) {
+    let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+    if before_expiration {
+        option.expiration_ns = UnixNanos::from(u64::MAX);
+    }
+    let orders = OrderTracker::new(NATIVE_CLIENT_ID);
+    let instrument_provider = create_test_instrument_provider();
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let commission_cache = Arc::new(Mutex::new(CommissionCache::new()));
+    let pending_execution_cache = Arc::new(Mutex::new(PendingExecutionCache::new()));
+    let position_tracker = create_position_tracker();
+    instrument_provider.insert_test_instrument(InstrumentAny::from(option), 12345, 1);
+
+    let mut exec_data = create_test_execution_data(0, "0002b331.6b2cb5e6.01.01", 3.0, 0.0, "SLD");
+    exec_data.execution.perm_id = 1_559_446_008;
+    exec_data.execution.option_exercise_type = option_exercise_type;
+    check_external_position_change(&position_tracker, 12345, dec!(3)).await;
+    InteractiveBrokersExecutionClient::handle_order_update(
+        &OrderUpdate::ExecutionData(exec_data),
+        &orders,
+        &instrument_provider,
+        &exec_sender.clone().into(),
+        nautilus_core::time::get_atomic_clock_realtime(),
+        AccountId::from("IB-001"),
+        Ustr::from("001"),
+        &commission_cache,
+        &pending_execution_cache,
+        &position_tracker,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(exec_receiver.try_recv().is_err());
+    assert_eq!(
+        pending_execution_cache
+            .lock()
+            .contains_key(&"0002b331.6b2cb5e6.01.01".to_string()),
+        expected_buffered
+    );
+
+    if !expected_buffered {
+        assert_eq!(
+            check_external_position_change(&position_tracker, 12345, Decimal::ZERO).await,
+            Some((true, dec!(3)))
+        );
+    }
 }
 
 #[rstest]
@@ -7477,6 +7588,119 @@ fn test_startup_skips_option_exercise_or_lapse_execution(
             );
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EvidenceScope {
+    InScope,
+    OtherInstrument,
+    ZeroQuantity,
+    UnreadableTime,
+}
+
+// An option exercise or lapse execution within the request's filters is delivery evidence in the
+// quantity it closed, whichever of it and its commission report IB sends first. One for another
+// instrument is not, and one whose quantity cannot be read leaves the executions incomplete
+#[rstest]
+#[case::expired_long(OptionExerciseType::Expired, "SLD", false, EvidenceScope::InScope, Some((dec!(3), true)))]
+#[case::lapsed_long(OptionExerciseType::Lapse, "SLD", false, EvidenceScope::InScope, Some((dec!(3), true)))]
+#[case::assigned_short(OptionExerciseType::Assigned, "BOT", false, EvidenceScope::InScope, Some((dec!(-3), false)))]
+#[case::commission_first(OptionExerciseType::Expired, "SLD", true, EvidenceScope::InScope, Some((dec!(3), true)))]
+#[case::order_fill(OptionExerciseType::None, "SLD", false, EvidenceScope::InScope, None)]
+#[case::other_instrument(
+    OptionExerciseType::Expired,
+    "SLD",
+    false,
+    EvidenceScope::OtherInstrument,
+    None
+)]
+#[case::zero_quantity(
+    OptionExerciseType::Expired,
+    "SLD",
+    false,
+    EvidenceScope::ZeroQuantity,
+    None
+)]
+#[case::unreadable_time(
+    OptionExerciseType::Expired,
+    "SLD",
+    false,
+    EvidenceScope::UnreadableTime,
+    None
+)]
+fn test_fill_report_collector_records_option_exercise_or_lapse_evidence(
+    #[case] exercise_type: OptionExerciseType,
+    #[case] side: &str,
+    #[case] commission_first: bool,
+    #[case] scope: EvidenceScope,
+    #[case] expected: Option<(Decimal, bool)>,
+) {
+    let (client, _, _) = create_test_execution_client();
+    let option = nautilus_model::instruments::stubs::option_contract_appl();
+    let option_id = option.id;
+    client
+        .instrument_provider
+        .insert_test_instrument(InstrumentAny::from(option), 12345, 1);
+    let shares = if matches!(scope, EvidenceScope::ZeroQuantity) {
+        0.0
+    } else {
+        3.0
+    };
+    let mut exec_data = create_test_execution_data(0, "0002b331.6b2cb5e6.01.01", shares, 0.0, side);
+    exec_data.execution.perm_id = 1_559_446_008;
+    exec_data.execution.option_exercise_type = exercise_type;
+    let ts_event = parse::parse_execution_time(&exec_data.execution.time).unwrap();
+
+    if matches!(scope, EvidenceScope::UnreadableTime) {
+        exec_data.execution.time = String::from("not a time");
+    }
+
+    let mut items = vec![
+        Executions::ExecutionData(exec_data),
+        Executions::CommissionReport(create_test_commission_report(
+            "0002b331.6b2cb5e6.01.01",
+            0.0,
+        )),
+    ];
+
+    if commission_first {
+        items.reverse();
+    }
+
+    let context = report_context(&client);
+    let cmd = match scope {
+        EvidenceScope::OtherInstrument => GenerateFillReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(equity_aapl().id()))
+            .build()
+            .unwrap(),
+        _ => create_test_fills_cmd(),
+    };
+    let mut collector = FillReportCollector::new(&context, &cmd, UnixNanos::default());
+    for item in items {
+        collector.push(Ok(item));
+    }
+    let (evidence, _) = collector.finish();
+
+    let expected: Vec<OptionExpiration> = expected
+        .map(|(signed_qty, lapsed)| OptionExpiration {
+            execution_id: "0002b331.6b2cb5e6.01.01".to_string(),
+            instrument_id: option_id,
+            signed_qty,
+            ts_event,
+            lapsed,
+        })
+        .into_iter()
+        .collect();
+    assert_eq!(evidence.option_expirations, expected);
+    assert_eq!(
+        evidence.missing_all,
+        matches!(
+            scope,
+            EvidenceScope::ZeroQuantity | EvidenceScope::UnreadableTime
+        )
+    );
+    assert!(evidence.missing_commissions.is_empty());
 }
 
 // Applies a mass status the way startup reconciliation does, through the execution manager and a

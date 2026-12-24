@@ -3466,3 +3466,43 @@ async fn test_zero_quantity_fill_does_not_suppress_hedge_position_report() {
         Quantity::from("5.0")
     );
 }
+
+#[rstest]
+#[case::before_expiration(false, true, vec![(OrderSide::Buy, Quantity::from("10"), Price::from("2.50"))])]
+#[case::after_expiration(true, true, vec![])]
+#[case::after_expiration_without_delivery(true, false, vec![(OrderSide::Buy, Quantity::from("10"), Price::from("2.50"))])]
+#[tokio::test]
+async fn test_position_check_leaves_expired_option_contract_to_delivery(
+    #[case] expired: bool,
+    #[case] client_delivers: bool,
+    #[case] expected_fills: Vec<(OrderSide, Quantity, Price)>,
+) {
+    let config = ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    };
+    let mut ctx = TestContext::with_config(config);
+    let option = option_contract_appl();
+
+    if expired {
+        ctx.advance_time(option.expiration_ns.as_u64());
+    }
+
+    let instrument = InstrumentAny::OptionContract(option);
+    ctx.add_instrument(instrument.clone());
+    ctx.add_position(&create_test_position(
+        &instrument,
+        PositionId::from("P-EXPIRY"),
+        OrderSide::Sell,
+        "10",
+        "2.50",
+    ));
+
+    // The venue no longer reports the contract
+    let mock_client = MockExecutionClient::new(vec![]).with_option_deliveries(client_delivers);
+    let clients: Vec<&dyn ExecutionClient> = vec![&mock_client];
+
+    let events = ctx.manager.check_positions_consistency(&clients).await;
+
+    assert_eq!(filled_events(&events), expected_fills);
+}

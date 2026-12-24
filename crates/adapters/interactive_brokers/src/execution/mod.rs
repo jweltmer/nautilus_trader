@@ -22,6 +22,7 @@ pub mod parse;
 pub mod transform;
 
 mod commands;
+mod delivery;
 mod incarnations;
 mod order_state;
 mod reports;

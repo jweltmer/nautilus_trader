@@ -54,14 +54,26 @@ pub(super) fn settle_option_delivery(
     cache: &mut Cache,
     account_id: AccountId,
     delivery: &OptionDelivery,
+    client_delivers_options: bool,
 ) -> Vec<(Position, Quantity)> {
     let close = delivery.close;
     let instrument_id = close.instrument_id;
+    let expiration = if client_delivers_options {
+        delivered_option_expiration(cache, instrument_id)
+    } else {
+        option_expiration(cache, instrument_id)
+    };
 
     if close.close_type != InstrumentCloseType::ContractExpired
         || close.close_price.as_decimal() < Decimal::ZERO
-        || option_expiration(cache, instrument_id) != Some(close.ts_event)
+        || expiration != Some(close.ts_event)
     {
+        log::error!(
+            "Ignoring option delivery for {instrument_id}/{account_id}: {:?} close at {} on {} does not match the option's expiration {expiration:?}",
+            close.close_type,
+            close.close_price,
+            close.ts_event,
+        );
         return Vec::new();
     }
 
@@ -140,7 +152,7 @@ pub fn option_is_settled(
     account_id: AccountId,
     instrument_id: InstrumentId,
 ) -> bool {
-    let is_option_delivery = option_expiration(cache, instrument_id).is_some();
+    let is_option_delivery = delivered_option_expiration(cache, instrument_id).is_some();
     if !is_option_delivery && position_settlement_expiration(cache, instrument_id).is_none() {
         return false;
     }
@@ -194,6 +206,22 @@ pub fn option_expiration(cache: &Cache, instrument_id: InstrumentId) -> Option<U
     }
 
     None
+}
+
+/// Returns the expiration of a cached option that settles from delivery evidence when its
+/// execution client reports it.
+///
+/// Extends [`option_expiration`] to dated option contracts, whose deliveries only an execution
+/// client that delivers option expirations reports.
+#[must_use]
+pub fn delivered_option_expiration(
+    cache: &Cache,
+    instrument_id: InstrumentId,
+) -> Option<UnixNanos> {
+    option_expiration(cache, instrument_id).or_else(|| match cache.instrument(&instrument_id) {
+        Some(InstrumentAny::OptionContract(option)) => Some(option.expiration_ns),
+        _ => None,
+    })
 }
 
 /// Returns the expiry of a binary option that settles through account settlement receipts.

@@ -64,8 +64,8 @@ use nautilus_execution::{
     engine::{
         ExecutionEngine, ReportReconciler,
         settlement::{
-            option_expiration, option_is_settled, position_settlement_applied,
-            position_settlement_expiration,
+            delivered_option_expiration, option_expiration, option_is_settled,
+            position_settlement_applied, position_settlement_expiration,
         },
     },
     reconciliation::{
@@ -192,6 +192,7 @@ pub struct ExecutionManager {
     position_activity_revisions: IndexMap<InstrumentAccountKey, u64>,
     position_recon: IndexMap<InstrumentAccountKey, PositionReconciliationState>,
     position_recon_tolerances: IndexMap<AccountId, Decimal>,
+    option_delivery_accounts: IndexSet<AccountId>,
 }
 
 impl Debug for ExecutionManager {
@@ -220,6 +221,7 @@ impl Debug for ExecutionManager {
             .field("position_activity_revisions", &self.position_activity_revisions)
             .field("position_recon", &self.position_recon)
             .field("position_recon_tolerances", &self.position_recon_tolerances)
+            .field("option_delivery_accounts", &self.option_delivery_accounts)
             .finish()
     }
 }
@@ -260,6 +262,7 @@ impl ExecutionManager {
             position_activity_revisions: IndexMap::new(),
             position_recon: IndexMap::new(),
             position_recon_tolerances: IndexMap::new(),
+            option_delivery_accounts: IndexSet::new(),
         })
     }
 
@@ -727,6 +730,14 @@ impl ExecutionManager {
         };
 
         self.position_recon_tolerances.insert(account_id, tolerance);
+    }
+
+    /// Records that an execution client for `account_id` delivers option expirations.
+    ///
+    /// Reconciliation leaves an expired `OptionContract` position in such an account open for
+    /// the client's delivery evidence, whichever client reports the account's positions.
+    pub(crate) fn add_option_delivery_account(&mut self, account_id: AccountId) {
+        self.option_delivery_accounts.insert(account_id);
     }
 
     /// Returns the account tolerance, falling back to the default.
@@ -1535,7 +1546,7 @@ impl ExecutionManager {
         let mut positions_created = 0;
 
         for (instrument_id, reports) in &positions {
-            if !self.should_reconcile_position_snapshot(instrument_id) {
+            if !self.should_reconcile_position_snapshot(instrument_id, mass_status.account_id) {
                 log::debug!(
                     "Skipping position reports for {instrument_id}: outside reconciliation scope or expired option"
                 );
@@ -1877,7 +1888,7 @@ impl ExecutionManager {
         let mut unresolved = Vec::new();
 
         for (instrument_id, reports) in mass_status.position_reports() {
-            if !self.should_reconcile_position_snapshot(&instrument_id) {
+            if !self.should_reconcile_position_snapshot(&instrument_id, mass_status.account_id) {
                 continue;
             }
 
@@ -2133,7 +2144,11 @@ impl ExecutionManager {
                 .position_reports()
                 .into_iter()
                 .filter(|(instrument_id, reports)| {
-                    !reports.is_empty() && self.should_reconcile_position_snapshot(instrument_id)
+                    !reports.is_empty()
+                        && self.should_reconcile_position_snapshot(
+                            instrument_id,
+                            mass_status.account_id,
+                        )
                 })
                 .map(|(instrument_id, _)| instrument_id)
                 .collect()
@@ -3094,6 +3109,10 @@ impl ExecutionManager {
                 client.account_id(),
                 client.position_reconciliation_tolerance(),
             );
+
+            if client.delivers_option_expirations() {
+                self.add_option_delivery_account(client.account_id());
+            }
 
             match client
                 .generate_position_status_reports(&check.command)
@@ -4290,21 +4309,34 @@ impl ExecutionManager {
                 .contains(instrument_id)
     }
 
-    fn should_reconcile_position_snapshot(&self, instrument_id: &InstrumentId) -> bool {
-        self.should_reconcile_instrument(instrument_id) && !self.is_expired_option(*instrument_id)
+    fn should_reconcile_position_snapshot(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: AccountId,
+    ) -> bool {
+        self.should_reconcile_instrument(instrument_id)
+            && !self.is_expired_option(*instrument_id, account_id)
     }
 
-    fn is_expired_option(&self, instrument_id: InstrumentId) -> bool {
-        option_expiration(&self.cache.borrow(), instrument_id)
-            .is_some_and(|expiry| expiry <= self.timestamp_ns())
+    // An option settles from its client's delivery evidence, so absence from position reports
+    // after expiration is not a flat position
+    fn is_expired_option(&self, instrument_id: InstrumentId, account_id: AccountId) -> bool {
+        let cache = self.cache.borrow();
+        let expiration = if self.option_delivery_accounts.contains(&account_id) {
+            delivered_option_expiration(&cache, instrument_id)
+        } else {
+            option_expiration(&cache, instrument_id)
+        };
+        expiration.is_some_and(|expiry| expiry <= self.timestamp_ns())
     }
 
     fn should_defer_position_reconciliation(
         &self,
-        instrument_id: InstrumentId,
+        key: InstrumentAccountKey,
         venue_reports: &[PositionStatusReport],
     ) -> bool {
-        self.is_expired_option(instrument_id)
+        let (instrument_id, account_id) = key;
+        self.is_expired_option(instrument_id, account_id)
             || (venue_reports
                 .iter()
                 .all(|report| report.signed_decimal_qty.is_zero())
@@ -4549,7 +4581,7 @@ impl ExecutionManager {
     ) -> Option<Vec<OrderEventAny>> {
         let (instrument_id, account_id) = key;
         // Position reports can wait for trade collection across the expiry boundary
-        if self.should_defer_position_reconciliation(instrument_id, venue_reports) {
+        if self.should_defer_position_reconciliation(key, venue_reports) {
             return None;
         }
 
@@ -6125,7 +6157,7 @@ impl ExecutionManager {
         let mut instruments = Vec::new();
 
         for (instrument_id, position_reports) in mass_status.position_reports() {
-            if !self.should_reconcile_position_snapshot(&instrument_id) {
+            if !self.should_reconcile_position_snapshot(&instrument_id, mass_status.account_id) {
                 log::debug!(
                     "Skipping fill adjustment for {instrument_id}: outside reconciliation scope or expired option"
                 );

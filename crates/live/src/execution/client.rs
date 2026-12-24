@@ -403,6 +403,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().settles_contract_expirations()
     }
 
+    fn delivers_option_expirations(&self) -> bool {
+        self.client.borrow().delivers_option_expirations()
+    }
+
     fn generate_account_state(
         &self,
         balances: Vec<AccountBalance>,
