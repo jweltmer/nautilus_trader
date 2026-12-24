@@ -52,6 +52,7 @@ impl LoggerConfig {
         clear_log_file=None,
         fileout_sync_on_flush=None,
         buffered_stdout=None,
+        module_levels=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -69,14 +70,17 @@ impl LoggerConfig {
         clear_log_file: Option<bool>,
         fileout_sync_on_flush: Option<bool>,
         buffered_stdout: Option<bool>,
+        module_levels: Option<std::collections::HashMap<String, String>>,
     ) -> PyResult<Self> {
         let component_levels = parse_component_levels(component_levels).map_err(to_pyvalue_err)?;
+        // Prefix-matched against the component, longest prefix first; "" matches every line
+        let module_levels = parse_component_levels(module_levels).map_err(to_pyvalue_err)?;
 
         let mut config = Self::new(
             stdout_level.map_or(LevelFilter::Info, map_log_level_to_filter),
             fileout_level.map_or(LevelFilter::Off, map_log_level_to_filter),
             component_levels,
-            AHashMap::new(),
+            module_levels,
             log_components_only.unwrap_or(false),
             is_colored.unwrap_or(true),
             print_config.unwrap_or(false),
@@ -110,6 +114,15 @@ impl LoggerConfig {
         self.component_level
             .iter()
             .map(|(component, level)| (component.to_string(), level.to_string()))
+            .collect()
+    }
+
+    #[getter]
+    #[pyo3(name = "module_levels")]
+    fn py_module_levels(&self) -> HashMap<String, String> {
+        self.module_level
+            .iter()
+            .map(|(module, level)| (module.to_string(), level.to_string()))
             .collect()
     }
 

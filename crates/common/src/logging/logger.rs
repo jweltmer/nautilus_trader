@@ -2074,6 +2074,47 @@ mod tests {
     }
 
     #[rstest]
+    fn test_filter_empty_prefix_caps_every_component() {
+        let module_filters = sorted_module_filters(AHashMap::from_iter([
+            (Ustr::from(""), LevelFilter::Info),
+            (
+                Ustr::from("nautilus_interactive_brokers::execution::updates"),
+                LevelFilter::Debug,
+            ),
+        ]));
+        let component_level = AHashMap::new();
+
+        assert!(!should_filter_log(
+            &Ustr::from("nautilus_interactive_brokers::execution::updates"),
+            Level::Debug,
+            &module_filters,
+            &component_level,
+            false
+        ));
+        assert!(should_filter_log(
+            &Ustr::from("nautilus_interactive_brokers::data"),
+            Level::Debug,
+            &module_filters,
+            &component_level,
+            false
+        ));
+        assert!(should_filter_log(
+            &Ustr::from("RiskEngine"),
+            Level::Debug,
+            &module_filters,
+            &component_level,
+            false
+        ));
+        assert!(!should_filter_log(
+            &Ustr::from("RiskEngine"),
+            Level::Info,
+            &module_filters,
+            &component_level,
+            false
+        ));
+    }
+
+    #[rstest]
     fn test_filter_module_precedence_over_component() {
         let module_filters = vec![(Ustr::from("nautilus_okx::websocket"), LevelFilter::Debug)];
         let component_level =
