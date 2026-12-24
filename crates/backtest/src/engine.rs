@@ -497,6 +497,25 @@ impl BacktestEngine {
         self.restore_starting_instruments()
     }
 
+    /// Retires an expired instrument from its venue's simulated exchange.
+    ///
+    /// See [`SimulatedExchange::retire_instrument`] for when an instrument can be retired. The
+    /// cache keeps its definition, and [`Self::reset`] rebuilds its matching engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument's venue has not been added, or the exchange refuses
+    /// to retire the instrument.
+    pub fn retire_instrument(&mut self, instrument_id: InstrumentId) -> anyhow::Result<()> {
+        let Some(exchange) = self.venues.get(&instrument_id.venue) else {
+            anyhow::bail!(
+                "Cannot retire {instrument_id}: venue {} has not been added",
+                instrument_id.venue
+            );
+        };
+        exchange.borrow_mut().retire_instrument(instrument_id)
+    }
+
     /// Adds data to the engine for replay during the backtest run.
     ///
     /// # Errors
@@ -7037,6 +7056,31 @@ mod tests {
         let cache = engine.kernel.cache();
         assert!(cache.borrow().instrument(&early.id()).is_some());
         assert!(cache.borrow().instrument(&late.id()).is_some());
+    }
+
+    #[rstest]
+    fn test_retire_instrument_retires_on_its_venue() {
+        let (mut engine, exchange, [early, perpetual, ..], error) =
+            retiring_option_engine(false, |_, _| {});
+        assert_eq!(error, None);
+
+        engine.retire_instrument(early.id()).unwrap();
+        assert!(exchange.borrow().get_matching_engine(&early.id()).is_none());
+        assert_eq!(
+            engine
+                .retire_instrument(perpetual.id())
+                .unwrap_err()
+                .to_string(),
+            "Cannot retire ETHUSDT-PERP.BINANCE: expiration has not been processed"
+        );
+        assert_eq!(
+            engine
+                .retire_instrument(InstrumentId::from("EARLY.XCME"))
+                .unwrap_err()
+                .to_string(),
+            "Cannot retire EARLY.XCME: venue XCME has not been added"
+        );
+        engine.dispose();
     }
 
     fn retired_leg_spread(legs: &[(InstrumentId, i64)]) -> InstrumentAny {
