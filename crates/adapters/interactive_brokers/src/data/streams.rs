@@ -3241,24 +3241,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_quote_sentinel_clears_side_and_suppresses_emission() {
+    async fn test_quote_sentinel_publishes_withdrawn_side_with_zero_size() {
         let instrument_id = instrument_id();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         let clock = get_atomic_clock_realtime();
         let quote_cache = Arc::new(tokio::sync::Mutex::new(QuoteCache::new()));
+        let price_size = |price_tick_type, size_tick_type, price, size| {
+            TickTypes::PriceSize(TickPriceSize {
+                price_tick_type,
+                price,
+                attributes: TickAttribute::default(),
+                size_tick_type,
+                size,
+            })
+        };
+        let bid = |price, size| price_size(TickType::Bid, TickType::BidSize, price, size);
+        let ask = |price, size| price_size(TickType::Ask, TickType::AskSize, price, size);
 
-        for (tick_type, size_type, price, size) in [
-            (TickType::Bid, TickType::BidSize, 99.5, 7.0),
-            (TickType::Ask, TickType::AskSize, 100.5, 9.0),
+        // IB withdraws a side with tickPrice -1 and size 0, then quotes it again
+        for (tick, expected) in [
+            (bid(99.5, 7.0), None),
+            (ask(100.5, 9.0), Some((99.5, 7.0, 100.5, 9.0))),
+            (bid(-1.0, 0.0), Some((99.5, 0.0, 100.5, 9.0))),
+            (
+                TickTypes::Price(TickPrice {
+                    tick_type: TickType::Ask,
+                    price: 101.0,
+                    attributes: TickAttribute::default(),
+                }),
+                Some((99.5, 0.0, 101.0, 9.0)),
+            ),
+            (ask(-1.0, 0.0), Some((99.5, 0.0, 101.0, 0.0))),
+            (bid(99.0, 4.0), Some((99.0, 4.0, 101.0, 0.0))),
         ] {
             process_quote_tick_result(
-                Ok::<_, &'static str>(TickTypes::PriceSize(TickPriceSize {
-                    price_tick_type: tick_type,
-                    price,
-                    attributes: TickAttribute::default(),
-                    size_tick_type: size_type,
-                    size,
-                })),
+                Ok::<_, &'static str>(tick),
                 instrument_id,
                 IbPriceConverter::new(2),
                 0,
@@ -3269,48 +3286,18 @@ mod tests {
             )
             .await
             .unwrap();
+
+            let mut last = None;
+            while let Ok(DataEvent::Data(Data::Quote(quote))) = receiver.try_recv() {
+                last = Some((
+                    quote.bid_price.as_f64(),
+                    quote.bid_size.as_f64(),
+                    quote.ask_price.as_f64(),
+                    quote.ask_size.as_f64(),
+                ));
+            }
+            assert_eq!(last, expected);
         }
-
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            DataEvent::Data(Data::Quote(_))
-        ));
-
-        process_quote_tick_result(
-            Ok::<_, &'static str>(TickTypes::Price(TickPrice {
-                tick_type: TickType::Bid,
-                price: -1.0,
-                attributes: TickAttribute::default(),
-            })),
-            instrument_id,
-            IbPriceConverter::new(2),
-            0,
-            &sender.clone().into(),
-            &quote_cache,
-            clock,
-            false,
-        )
-        .await
-        .unwrap();
-
-        process_quote_tick_result(
-            Ok::<_, &'static str>(TickTypes::Price(TickPrice {
-                tick_type: TickType::Ask,
-                price: 101.0,
-                attributes: TickAttribute::default(),
-            })),
-            instrument_id,
-            IbPriceConverter::new(2),
-            0,
-            &sender.clone().into(),
-            &quote_cache,
-            clock,
-            false,
-        )
-        .await
-        .unwrap();
-
-        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

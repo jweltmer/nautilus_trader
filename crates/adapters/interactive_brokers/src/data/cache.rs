@@ -68,11 +68,30 @@ fn checked_price(price: anyhow::Result<Price>, ib_price: f64) -> Option<Price> {
     }
 }
 
+/// Returns the price and size to publish for one side of a quote.
+///
+/// A withdrawn side keeps the last price IB sent for it with zero size, the representation
+/// of an empty side in an L1 book.
+fn quote_side(
+    price: Option<f64>,
+    size: Option<f64>,
+    withdrawn: bool,
+    last_price: Option<f64>,
+) -> Option<(f64, f64)> {
+    match (price, size) {
+        (Some(price), Some(size)) => Some((price, size)),
+        _ if withdrawn => Some((price.or(last_price)?, 0.0)),
+        _ => None,
+    }
+}
+
 /// Quote cache that accumulates IB tick updates to build complete quotes.
 ///
 /// Interactive Brokers sends individual tick price and size updates (bid price,
 /// ask price, bid size, ask size). This cache accumulates these updates until
-/// we have a complete quote with both bid and ask sides.
+/// we have a complete quote with both bid and ask sides. After that, when IB
+/// withdraws a side (price -1 or size 0), the next quote carries that side with
+/// zero size at its last price until IB quotes it again.
 #[derive(Debug, Default)]
 pub struct QuoteCache {
     /// Cached quote state per instrument.
@@ -96,6 +115,10 @@ struct CachedQuote {
     last_emitted_ask_price: Option<f64>,
     /// Last complete quote tick (for fallback).
     last_complete_quote: Option<QuoteTick>,
+    /// Whether IB withdrew the bid (no-quote price or zero size) and has not restored its size.
+    bid_withdrawn: bool,
+    /// Whether IB withdrew the ask (no-quote price or zero size) and has not restored its size.
+    ask_withdrawn: bool,
 }
 
 impl QuoteCache {
@@ -117,12 +140,11 @@ impl QuoteCache {
         ts_init: UnixNanos,
     ) -> Option<QuoteTick> {
         if prices.is_sentinel(price, size) {
-            if let Some(cached) = self.quotes.get_mut(&instrument_id) {
-                cached.bid_price = None;
-                cached.bid_size = None;
-            }
-
-            return None;
+            let cached = self.quotes.get_mut(&instrument_id)?;
+            cached.bid_price = None;
+            cached.bid_size = None;
+            cached.bid_withdrawn = true;
+            return self.try_build_quote(instrument_id, prices, size_precision, ts_event, ts_init);
         }
 
         let cached = self
@@ -136,6 +158,8 @@ impl QuoteCache {
                 last_emitted_bid_price: None,
                 last_emitted_ask_price: None,
                 last_complete_quote: None,
+                bid_withdrawn: false,
+                ask_withdrawn: false,
             });
 
         cached.bid_price = Some(price);
@@ -154,12 +178,11 @@ impl QuoteCache {
         ts_init: UnixNanos,
     ) -> Option<QuoteTick> {
         if prices.is_sentinel(price, size) {
-            if let Some(cached) = self.quotes.get_mut(&instrument_id) {
-                cached.ask_price = None;
-                cached.ask_size = None;
-            }
-
-            return None;
+            let cached = self.quotes.get_mut(&instrument_id)?;
+            cached.ask_price = None;
+            cached.ask_size = None;
+            cached.ask_withdrawn = true;
+            return self.try_build_quote(instrument_id, prices, size_precision, ts_event, ts_init);
         }
 
         let cached = self
@@ -173,6 +196,8 @@ impl QuoteCache {
                 last_emitted_bid_price: None,
                 last_emitted_ask_price: None,
                 last_complete_quote: None,
+                bid_withdrawn: false,
+                ask_withdrawn: false,
             });
 
         cached.ask_price = Some(price);
@@ -213,11 +238,10 @@ impl QuoteCache {
         ignore_size_only: bool,
     ) -> Option<QuoteTick> {
         if !size.is_finite() || size <= 0.0 {
-            if let Some(cached) = self.quotes.get_mut(&instrument_id) {
-                cached.bid_size = None;
-            }
-
-            return None;
+            let cached = self.quotes.get_mut(&instrument_id)?;
+            cached.bid_size = None;
+            cached.bid_withdrawn = true;
+            return self.try_build_quote(instrument_id, prices, size_precision, ts_event, ts_init);
         }
 
         checked_quantity(size, size_precision)?;
@@ -233,10 +257,16 @@ impl QuoteCache {
                 last_emitted_bid_price: None,
                 last_emitted_ask_price: None,
                 last_complete_quote: None,
+                bid_withdrawn: false,
+                ask_withdrawn: false,
             });
+
+        // A size restoring a withdrawn bid is never size-only, it completes the quote again
+        let restored = std::mem::take(&mut cached.bid_withdrawn);
 
         // If filtering and we have emitted prices, check if this is a size-only update
         if ignore_size_only
+            && !restored
             && let Some(last_bid) = cached.last_emitted_bid_price
             && let Some(current_bid) = cached.bid_price
         {
@@ -285,11 +315,10 @@ impl QuoteCache {
         ignore_size_only: bool,
     ) -> Option<QuoteTick> {
         if !size.is_finite() || size <= 0.0 {
-            if let Some(cached) = self.quotes.get_mut(&instrument_id) {
-                cached.ask_size = None;
-            }
-
-            return None;
+            let cached = self.quotes.get_mut(&instrument_id)?;
+            cached.ask_size = None;
+            cached.ask_withdrawn = true;
+            return self.try_build_quote(instrument_id, prices, size_precision, ts_event, ts_init);
         }
 
         checked_quantity(size, size_precision)?;
@@ -305,10 +334,16 @@ impl QuoteCache {
                 last_emitted_bid_price: None,
                 last_emitted_ask_price: None,
                 last_complete_quote: None,
+                bid_withdrawn: false,
+                ask_withdrawn: false,
             });
+
+        // A size restoring a withdrawn ask is never size-only, it completes the quote again
+        let restored = std::mem::take(&mut cached.ask_withdrawn);
 
         // If filtering and we have emitted prices, check if this is a size-only update
         if ignore_size_only
+            && !restored
             && let Some(last_ask) = cached.last_emitted_ask_price
             && let Some(current_ask) = cached.ask_price
         {
@@ -334,11 +369,21 @@ impl QuoteCache {
     ) -> Option<QuoteTick> {
         let cached = self.quotes.get_mut(&instrument_id)?;
 
-        // Check if we have all required fields
-        let bid_price = cached.bid_price?;
-        let ask_price = cached.ask_price?;
-        let bid_size = cached.bid_size?;
-        let ask_size = cached.ask_size?;
+        // Once a quote is published, a side IB withdraws is published with zero size at its
+        // last price, so subscribers see the side go empty instead of keeping its old size
+        let published = cached.last_complete_quote.is_some();
+        let (bid_price, bid_size) = quote_side(
+            cached.bid_price,
+            cached.bid_size,
+            published && cached.bid_withdrawn,
+            cached.last_emitted_bid_price,
+        )?;
+        let (ask_price, ask_size) = quote_side(
+            cached.ask_price,
+            cached.ask_size,
+            published && cached.ask_withdrawn,
+            cached.last_emitted_ask_price,
+        )?;
 
         let bid_qty = checked_quantity(bid_size, size_precision)?;
         let ask_qty = checked_quantity(ask_size, size_precision)?;
@@ -596,17 +641,23 @@ mod tests {
             UnixNanos::new(2),
             UnixNanos::new(2),
         );
-        let after = cache.update_ask_size(
-            instrument_id,
-            12.0,
-            prices,
-            0,
-            UnixNanos::new(3),
-            UnixNanos::new(3),
-        );
+        let after = cache
+            .update_ask_size(
+                instrument_id,
+                12.0,
+                prices,
+                0,
+                UnixNanos::new(3),
+                UnixNanos::new(3),
+            )
+            .unwrap();
 
-        assert!(cleared.is_none());
-        assert!(after.is_none());
+        let cleared = cleared.unwrap();
+        assert_eq!(cleared.bid_price.as_f64(), 0.055);
+        assert_eq!(cleared.bid_size, Quantity::zero(0));
+        assert_eq!(cleared.ask_size.as_f64(), 12.0);
+        assert_eq!(after.bid_size, Quantity::zero(0));
+        assert_eq!(after.ts_event, UnixNanos::new(3));
     }
 
     #[rstest]
@@ -1210,12 +1261,180 @@ mod tests {
         );
 
         // IB's no-quote sentinel arrives as the raw -1, before any conversion, and clears the
-        // side, so a later size update has no bid to complete a quote with
-        let cleared =
-            cache.update_bid_price(instrument_id, -1.0, None, prices, 0, ts_event, ts_init);
-        let quote = cache.update_ask_size(instrument_id, 30.0, prices, 0, ts_event, ts_init);
+        // side, so later quotes keep the bid empty
+        let cleared = cache
+            .update_bid_price(instrument_id, -1.0, None, prices, 0, ts_event, ts_init)
+            .unwrap();
+        let quote = cache
+            .update_ask_size(instrument_id, 30.0, prices, 0, ts_event, ts_init)
+            .unwrap();
 
-        assert!(cleared.is_none());
-        assert!(quote.is_none());
+        assert_eq!(cleared.bid_price.as_f64(), 4.2525);
+        assert_eq!(cleared.bid_size, Quantity::zero(0));
+        assert_eq!(quote.bid_size, Quantity::zero(0));
+        assert_eq!(quote.ask_size.as_f64(), 30.0);
+    }
+
+    #[rstest]
+    #[case::bid_price_sentinel(TickType::Bid, -1.0, None)]
+    #[case::bid_price_size_sentinel(TickType::Bid, -1.0, Some(0.0))]
+    #[case::bid_zero_size(TickType::BidSize, 0.0, None)]
+    #[case::ask_price_sentinel(TickType::Ask, -1.0, None)]
+    #[case::ask_price_size_sentinel(TickType::Ask, -1.0, Some(0.0))]
+    #[case::ask_zero_size(TickType::AskSize, 0.0, None)]
+    fn test_quote_cache_publishes_withdrawn_side_with_zero_size(
+        #[case] tick_type: TickType,
+        #[case] value: f64,
+        #[case] size: Option<f64>,
+    ) {
+        let mut cache = QuoteCache::new();
+        let instrument_id = instrument_id();
+        let prices = IbPriceConverter::new(2);
+        let ts = UnixNanos::new(1);
+        cache.update_bid_price(instrument_id, 1.25, None, prices, 0, ts, ts);
+        cache.update_ask_price(instrument_id, 1.35, None, prices, 0, ts, ts);
+        cache.update_bid_size(instrument_id, 10.0, prices, 0, ts, ts);
+        cache.update_ask_size(instrument_id, 20.0, prices, 0, ts, ts);
+
+        let ts = UnixNanos::new(2);
+        let quote = match tick_type {
+            TickType::Bid => cache.update_bid_price(instrument_id, value, size, prices, 0, ts, ts),
+            TickType::Ask => cache.update_ask_price(instrument_id, value, size, prices, 0, ts, ts),
+            TickType::BidSize => cache.update_bid_size(instrument_id, value, prices, 0, ts, ts),
+            TickType::AskSize => cache.update_ask_size(instrument_id, value, prices, 0, ts, ts),
+            _ => unreachable!(),
+        }
+        .unwrap();
+
+        let bid_withdrawn = matches!(tick_type, TickType::Bid | TickType::BidSize);
+        let (bid_size, ask_size) = if bid_withdrawn {
+            (Quantity::zero(0), Quantity::from(20))
+        } else {
+            (Quantity::from(10), Quantity::zero(0))
+        };
+        assert_eq!(quote.bid_price.as_f64(), 1.25);
+        assert_eq!(quote.ask_price.as_f64(), 1.35);
+        assert_eq!(quote.bid_size, bid_size);
+        assert_eq!(quote.ask_size, ask_size);
+        assert_eq!(quote.ts_event, ts);
+        assert_eq!(cache.get_last_quote(&instrument_id), Some(&quote));
+    }
+
+    #[rstest]
+    #[case::bid(true)]
+    #[case::ask(false)]
+    fn test_quote_cache_restores_withdrawn_side(#[case] bid: bool) {
+        let mut cache = QuoteCache::new();
+        let instrument_id = instrument_id();
+        let prices = IbPriceConverter::new(2);
+        let ts = UnixNanos::new(1);
+        cache.update_bid_price(instrument_id, 1.25, None, prices, 0, ts, ts);
+        cache.update_ask_price(instrument_id, 1.35, None, prices, 0, ts, ts);
+        cache.update_bid_size(instrument_id, 10.0, prices, 0, ts, ts);
+        cache.update_ask_size(instrument_id, 20.0, prices, 0, ts, ts);
+
+        // IB withdraws the side, then quotes it again at a new price and size
+        let withdrawn = if bid {
+            cache.update_bid_price(instrument_id, -1.0, Some(0.0), prices, 0, ts, ts)
+        } else {
+            cache.update_ask_price(instrument_id, -1.0, Some(0.0), prices, 0, ts, ts)
+        };
+        let repriced = if bid {
+            cache.update_bid_price(instrument_id, 1.2, Some(5.0), prices, 0, ts, ts)
+        } else {
+            cache.update_ask_price(instrument_id, 1.4, Some(5.0), prices, 0, ts, ts)
+        };
+        let restored = if bid {
+            cache.update_bid_size_with_filter(instrument_id, 5.0, prices, 0, ts, ts, true)
+        } else {
+            cache.update_ask_size_with_filter(instrument_id, 5.0, prices, 0, ts, ts, true)
+        };
+
+        let (withdrawn, repriced, restored) =
+            (withdrawn.unwrap(), repriced.unwrap(), restored.unwrap());
+        if bid {
+            assert_eq!(withdrawn.bid_size, Quantity::zero(0));
+            assert_eq!(repriced.bid_price.as_f64(), 1.2);
+            assert_eq!(repriced.bid_size, Quantity::zero(0));
+            assert_eq!(restored.bid_price.as_f64(), 1.2);
+            assert_eq!(restored.bid_size, Quantity::from(5));
+            assert_eq!(restored.ask_size, Quantity::from(20));
+        } else {
+            assert_eq!(withdrawn.ask_size, Quantity::zero(0));
+            assert_eq!(repriced.ask_price.as_f64(), 1.4);
+            assert_eq!(repriced.ask_size, Quantity::zero(0));
+            assert_eq!(restored.ask_price.as_f64(), 1.4);
+            assert_eq!(restored.ask_size, Quantity::from(5));
+            assert_eq!(restored.bid_size, Quantity::from(10));
+        }
+    }
+
+    #[rstest]
+    fn test_quote_cache_restores_withdrawn_size_at_unchanged_price() {
+        // A zero size withdraws the bid without a price tick, and the same price returns with
+        // a size-only update, which the size-only filter must not suppress
+        let mut cache = QuoteCache::new();
+        let instrument_id = instrument_id();
+        let prices = IbPriceConverter::new(2);
+        let ts = UnixNanos::new(1);
+        cache.update_bid_price(instrument_id, 1.25, None, prices, 0, ts, ts);
+        cache.update_ask_price(instrument_id, 1.35, None, prices, 0, ts, ts);
+        cache.update_bid_size(instrument_id, 10.0, prices, 0, ts, ts);
+        cache.update_ask_size(instrument_id, 20.0, prices, 0, ts, ts);
+
+        let withdrawn = cache
+            .update_bid_size_with_filter(instrument_id, 0.0, prices, 0, ts, ts, true)
+            .unwrap();
+        let restored = cache
+            .update_bid_size_with_filter(instrument_id, 8.0, prices, 0, ts, ts, true)
+            .unwrap();
+        let size_only =
+            cache.update_bid_size_with_filter(instrument_id, 9.0, prices, 0, ts, ts, true);
+
+        assert_eq!(withdrawn.bid_size, Quantity::zero(0));
+        assert_eq!(restored.bid_price.as_f64(), 1.25);
+        assert_eq!(restored.bid_size, Quantity::from(8));
+        assert!(size_only.is_none());
+    }
+
+    #[rstest]
+    #[case::bid_price_sentinel(TickType::Bid)]
+    #[case::bid_zero_size(TickType::BidSize)]
+    #[case::ask_price_sentinel(TickType::Ask)]
+    #[case::ask_zero_size(TickType::AskSize)]
+    fn test_quote_cache_side_without_quote_before_first_quote_publishes_nothing(
+        #[case] tick_type: TickType,
+    ) {
+        // Until both sides have been quoted no quote is published, as before any withdrawal
+        let mut cache = QuoteCache::new();
+        let instrument_id = instrument_id();
+        let prices = IbPriceConverter::new(2);
+        let ts = UnixNanos::new(1);
+        cache.update_bid_price(instrument_id, 1.25, None, prices, 0, ts, ts);
+        cache.update_ask_price(instrument_id, 1.35, None, prices, 0, ts, ts);
+
+        let (withdrawn, other) = match tick_type {
+            TickType::Bid => (
+                cache.update_bid_price(instrument_id, -1.0, Some(0.0), prices, 0, ts, ts),
+                cache.update_ask_size(instrument_id, 20.0, prices, 0, ts, ts),
+            ),
+            TickType::BidSize => (
+                cache.update_bid_size(instrument_id, 0.0, prices, 0, ts, ts),
+                cache.update_ask_size(instrument_id, 20.0, prices, 0, ts, ts),
+            ),
+            TickType::Ask => (
+                cache.update_ask_price(instrument_id, -1.0, Some(0.0), prices, 0, ts, ts),
+                cache.update_bid_size(instrument_id, 10.0, prices, 0, ts, ts),
+            ),
+            TickType::AskSize => (
+                cache.update_ask_size(instrument_id, 0.0, prices, 0, ts, ts),
+                cache.update_bid_size(instrument_id, 10.0, prices, 0, ts, ts),
+            ),
+            _ => unreachable!(),
+        };
+
+        assert!(withdrawn.is_none());
+        assert!(other.is_none());
+        assert!(cache.get_last_quote(&instrument_id).is_none());
     }
 }
