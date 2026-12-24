@@ -19,6 +19,7 @@ pub mod config;
 pub mod ids_generator;
 pub mod inflight;
 pub mod orders;
+pub mod precision;
 
 mod book;
 mod settlement;
@@ -84,9 +85,10 @@ use ustr::Ustr;
 use self::{
     book::{ConsumptionJournal, L3Consumption, ReopenPrices, TouchObservation},
     config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
-    ids_generator::IdsGenerator,
+    ids_generator::{IdsCounters, IdsGenerator},
     inflight::InflightOrders,
     orders::{MatchingOrders, OtoCommand},
+    precision::DataPrecision,
 };
 use crate::{
     engine::netting_position_id,
@@ -276,6 +278,47 @@ impl OrderMatchingEngine {
             option_settlement_failed: false,
             option_settlement_warning: None,
         }
+    }
+
+    /// Creates a new [`OrderMatchingEngine`] in the state of an earlier engine for the same
+    /// instrument and raw ID whose expiration was processed.
+    ///
+    /// The engine starts expired, so it settles and cancels nothing again, continues the earlier
+    /// engine's identifier counters, and knows the trader's account if given.
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_expired(
+        instrument: InstrumentAny,
+        raw_id: u32,
+        fill_model: FillModelHandle,
+        fee_model: FeeModelHandle,
+        book_type: BookType,
+        oms_type: OmsType,
+        account_type: AccountType,
+        clock: Rc<RefCell<dyn Clock>>,
+        cache: Rc<RefCell<Cache>>,
+        config: OrderMatchingEngineConfig,
+        ids_counters: IdsCounters,
+        account: Option<(TraderId, AccountId)>,
+    ) -> Self {
+        let mut engine = Self::new(
+            instrument,
+            raw_id,
+            fill_model,
+            fee_model,
+            book_type,
+            oms_type,
+            account_type,
+            clock,
+            cache,
+            config,
+        );
+        engine.expiration_processed = true;
+        engine.ids_generator.set_counters(ids_counters);
+
+        if let Some((trader_id, account_id)) = account {
+            engine.account_ids.insert(trader_id, account_id);
+        }
+        engine
     }
 
     /// Checks whether a simulated account can trade an instrument.
@@ -1324,28 +1367,21 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    fn check_price_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
-        let expected = self.instrument.price_precision();
-        if actual != expected {
-            anyhow::bail!(
-                "Invalid {field} precision {actual}, expected {expected} for {}",
-                self.instrument.id()
-            );
+    // Returns the precision market data for this engine's instrument must match
+    fn data_precision(&self) -> DataPrecision {
+        DataPrecision {
+            instrument_id: self.instrument.id(),
+            price_precision: self.instrument.price_precision(),
+            size_precision: self.instrument.size_precision(),
         }
+    }
 
-        Ok(())
+    fn check_price_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
+        self.data_precision().check_price(actual, field)
     }
 
     fn check_size_precision(&self, actual: u8, field: &str) -> anyhow::Result<()> {
-        let expected = self.instrument.size_precision();
-        if actual != expected {
-            anyhow::bail!(
-                "Invalid {field} precision {actual}, expected {expected} for {}",
-                self.instrument.id()
-            );
-        }
-
-        Ok(())
+        self.data_precision().check_size(actual, field)
     }
 
     /// Returns the number of market data events skipped for precision mismatches since reset.
@@ -2157,6 +2193,13 @@ impl OrderMatchingEngine {
     #[must_use]
     pub const fn is_expiration_processed(&self) -> bool {
         self.expiration_processed
+    }
+
+    /// Returns the counters of the engine's identifier generator, which
+    /// [`Self::new_expired`] continues.
+    #[must_use]
+    pub const fn ids_counters(&self) -> IdsCounters {
+        self.ids_generator.counters()
     }
 
     /// Returns whether tracked fills still await acknowledgement in cached positions.
