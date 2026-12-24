@@ -69,10 +69,8 @@ impl OrderMatchingEngine {
         log::debug!("Processing {delta}");
 
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
-        if matches!(delta.action, BookAction::Add | BookAction::Update) {
-            self.check_price_precision(delta.order.price.precision, "delta order price")?;
-            self.check_size_precision(delta.order.size.precision, "delta order size")?;
-        }
+        self.data_precision()
+            .check_deltas(std::slice::from_ref(delta))?;
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
@@ -151,12 +149,7 @@ impl OrderMatchingEngine {
         log::debug!("Processing {deltas}");
 
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
-        for delta in &deltas.deltas {
-            if matches!(delta.action, BookAction::Add | BookAction::Update) {
-                self.check_price_precision(delta.order.price.precision, "delta order price")?;
-                self.check_size_precision(delta.order.size.precision, "delta order size")?;
-            }
-        }
+        self.data_precision().check_deltas(&deltas.deltas)?;
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
@@ -304,23 +297,7 @@ impl OrderMatchingEngine {
         log::debug!("Processing OrderBookDepth for {}", depth.instrument_id);
 
         // Validate precision for non-padding entries
-        for order in &depth.bids {
-            if order.side.is_none() || !order.size.is_positive() {
-                continue;
-            }
-
-            self.check_price_precision(order.price.precision, "bid price")?;
-            self.check_size_precision(order.size.precision, "bid size")?;
-        }
-
-        for order in &depth.asks {
-            if order.side.is_none() || !order.size.is_positive() {
-                continue;
-            }
-
-            self.check_price_precision(order.price.precision, "ask price")?;
-            self.check_size_precision(order.size.precision, "ask size")?;
-        }
+        self.data_precision().check_depth(depth)?;
 
         let (top_bid, top_ask) = if self.book_type == BookType::L1_MBP || self.config.queue_position
         {
