@@ -4677,6 +4677,11 @@ impl ExecutionEngine {
     }
 
     fn reconcile_mass_status_settlements(&mut self, status: &ExecutionMassStatus) {
+        let client_delivers_options = self
+            .clients
+            .get(&status.client_id)
+            .is_some_and(|client| client.client.delivers_option_expirations());
+
         for delivery in status
             .option_deliveries()
             .iter()
@@ -4686,6 +4691,7 @@ impl ExecutionEngine {
                 &mut self.cache.borrow_mut(),
                 status.account_id,
                 delivery,
+                client_delivers_options,
             );
             self.publish_settled_positions(&delivery.close, settled);
         }

@@ -65,7 +65,7 @@ use nautilus_model::{
     data::{InstrumentClose, QuoteTick},
     enums::{
         AccountType, AssetClass, ContingencyType, InstrumentCloseType, LiquiditySide, OmsType,
-        OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
+        OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::{
         AccountState, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled,
@@ -83,8 +83,10 @@ use nautilus_model::{
         StrategyId, Symbol, TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
-        CryptoOption, CurrencyPair, FuturesContract, Instrument, InstrumentAny,
-        stubs::{audusd_sim, binary_option, crypto_option_btc_deribit, gbpusd_sim},
+        CryptoOption, CurrencyPair, FuturesContract, Instrument, InstrumentAny, OptionContract,
+        stubs::{
+            audusd_sim, binary_option, crypto_option_btc_deribit, gbpusd_sim, option_contract_appl,
+        },
     },
     orders::{
         FILL_REPORT_ORDER_TAG, Order, OrderAny, OrderList,
@@ -739,6 +741,177 @@ fn test_option_delivery_settles_only_matching_account(
     ));
     assert!(cache.is_position_closed(&position_id));
     assert!(cache.is_position_open(&other_position_id));
+}
+
+fn option_contract_delivery_engine(
+    client_delivers: bool,
+) -> (Rc<RefCell<ExecutionEngine>>, ClientId) {
+    let (engine, _) = binary_settlement_engine(false);
+    let client_id = ClientId::from("IB");
+    let mut client = StubExecutionClient::new(
+        client_id,
+        AccountId::from("IB-001"),
+        Venue::from("INTERACTIVE_BROKERS"),
+        OmsType::Netting,
+        None,
+    );
+
+    if client_delivers {
+        client = client.with_delivers_option_expirations();
+    }
+    engine
+        .borrow_mut()
+        .register_client(Box::new(client))
+        .unwrap();
+    (engine, client_id)
+}
+
+#[rstest]
+#[case::long_call_in_the_money(OptionKind::Call, OrderSide::Buy, "5.00", dec!(29.00))]
+#[case::short_put_in_the_money(OptionKind::Put, OrderSide::Sell, "5.00", dec!(-31.00))]
+#[case::long_put_worthless(OptionKind::Put, OrderSide::Buy, "0.00", dec!(-21.00))]
+fn test_option_delivery_settles_option_contract_at_payout(
+    mut option_contract_appl: OptionContract,
+    #[case] option_kind: OptionKind,
+    #[case] side: OrderSide,
+    #[case] payout: &str,
+    #[case] pnl: Decimal,
+) {
+    let (engine, client_id) = option_contract_delivery_engine(true);
+    option_contract_appl.option_kind = option_kind;
+    let expiration = option_contract_appl.expiration_ns;
+    let instrument = InstrumentAny::OptionContract(option_contract_appl);
+    let instrument_id = instrument.id();
+    let account = AccountId::from("IB-001");
+    let position_id = PositionId::from("P-001");
+    let qty = Quantity::from(10);
+    let fill = build_order_filled(
+        TraderId::test_default(),
+        StrategyId::from("S-001"),
+        instrument_id,
+        ClientOrderId::from("O-001"),
+        VenueOrderId::from("V-001"),
+        account,
+        TradeId::from("T-001"),
+        side,
+        OrderType::Market,
+        qty,
+        Price::from("2.00"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        Some(position_id),
+        Some(Money::from("1.00 USD")),
+    );
+    let position = Position::new(&instrument, fill);
+    let cache = engine.borrow().cache().clone();
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let close = InstrumentClose::new(
+        instrument_id,
+        Price::from(payout),
+        InstrumentCloseType::ContractExpired,
+        expiration,
+        expiration,
+    );
+    let mut status =
+        ExecutionMassStatus::new(client_id, account, instrument_id.venue, expiration, None);
+    status.set_option_deliveries(vec![OptionDelivery {
+        close,
+        signed_qty: position.signed_decimal_qty(),
+    }]);
+    let (events, handler) = capture_position_events();
+
+    engine.borrow_mut().reconcile_execution_mass_status(&status);
+    msgbus::unsubscribe_position_events("events.position.*".into(), &handler);
+
+    let events = events.borrow();
+    let [PositionEvent::PositionClosed(event)] = events.as_slice() else {
+        panic!("expected one close event, was {events:?}");
+    };
+
+    assert_eq!(event.last_px, close.close_price);
+    assert_eq!(event.closing_order_id, None);
+    assert_eq!(event.ts_event, expiration);
+    assert_eq!(
+        event.realized_pnl,
+        Some(Money::from_decimal(pnl, Currency::USD()).unwrap())
+    );
+    assert!(cache.borrow().is_position_closed(&position_id));
+}
+
+#[rstest]
+#[case::client_without_option_deliveries(ClientId::from("IB"))]
+#[case::unregistered_client(ClientId::from("OTHER"))]
+fn test_option_delivery_ignored_unless_client_delivers_option_expirations(
+    option_contract_appl: OptionContract,
+    #[case] reporting_client: ClientId,
+) {
+    let (engine, _) = option_contract_delivery_engine(false);
+    let expiration = option_contract_appl.expiration_ns;
+    let instrument = InstrumentAny::OptionContract(option_contract_appl);
+    let instrument_id = instrument.id();
+    let account = AccountId::from("IB-001");
+    let position_id = PositionId::from("P-001");
+    let fill = build_order_filled(
+        TraderId::test_default(),
+        StrategyId::from("S-001"),
+        instrument_id,
+        ClientOrderId::from("O-001"),
+        VenueOrderId::from("V-001"),
+        account,
+        TradeId::from("T-001"),
+        OrderSide::Sell,
+        OrderType::Market,
+        Quantity::from(10),
+        Price::from("2.00"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        Some(position_id),
+        None,
+    );
+    let position = Position::new(&instrument, fill);
+    let cache = engine.borrow().cache().clone();
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let close = InstrumentClose::new(
+        instrument_id,
+        Price::from("0.00"),
+        InstrumentCloseType::ContractExpired,
+        expiration,
+        expiration,
+    );
+    let mut status = ExecutionMassStatus::new(
+        reporting_client,
+        account,
+        instrument_id.venue,
+        expiration,
+        None,
+    );
+    status.set_option_deliveries(vec![OptionDelivery {
+        close,
+        signed_qty: position.signed_decimal_qty(),
+    }]);
+    let (events, handler) = capture_position_events();
+
+    engine.borrow_mut().reconcile_execution_mass_status(&status);
+    msgbus::unsubscribe_position_events("events.position.*".into(), &handler);
+
+    assert!(events.borrow().is_empty());
+    assert!(cache.borrow().is_position_open(&position_id));
 }
 
 #[rstest]

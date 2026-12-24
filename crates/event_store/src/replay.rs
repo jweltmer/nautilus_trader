@@ -36,8 +36,8 @@ use nautilus_common::{
 };
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos};
 use nautilus_execution::engine::settlement::{
-    option_expiration, option_is_settled, settle_instrument_close, settle_position_report,
-    settlement_close,
+    delivered_option_expiration, option_is_settled, settle_instrument_close,
+    settle_position_report, settlement_close,
 };
 use nautilus_model::{
     data::{Bar, BatchView, InstrumentClose, QuoteTick, TradeTick},
@@ -2505,7 +2505,7 @@ fn apply_position_closed(
 
     if closed.closing_order_id.is_none()
         && position.is_open()
-        && option_expiration(cache, closed.instrument_id) == Some(closed.ts_event)
+        && delivered_option_expiration(cache, closed.instrument_id) == Some(closed.ts_event)
     {
         if position.account_id != closed.account_id || position.quantity != closed.last_qty {
             return Err(apply_error(
@@ -2704,8 +2704,11 @@ mod tests {
             TradeId, VenueOrderId,
         },
         instruments::{
-            CryptoOption, Instrument, InstrumentAny,
-            stubs::{audusd_sim, binary_option, btcusd_bybit, crypto_option_btc_deribit},
+            CryptoOption, Instrument, InstrumentAny, OptionContract,
+            stubs::{
+                audusd_sim, binary_option, btcusd_bybit, crypto_option_btc_deribit,
+                option_contract_appl,
+            },
         },
         orders::{Order, OrderList},
         types::{Currency, Money, Price, Quantity},
@@ -6748,6 +6751,62 @@ mod tests {
             assert_eq!(other.events, position.events);
             assert!(cache.is_position_open(&position.id));
         }
+    }
+
+    #[rstest]
+    fn option_contract_delivery_replay_settles_position(option_contract_appl: OptionContract) {
+        let expiry = option_contract_appl.expiration_ns;
+        let instrument = InstrumentAny::OptionContract(option_contract_appl);
+        let filled = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-OPEN"))
+            .venue_order_id(VenueOrderId::from("V-O-OPEN"))
+            .trade_id(TradeId::from("T-O-OPEN"))
+            .last_qty(Quantity::from(2))
+            .last_px(Price::from("2.50"))
+            .currency(Currency::USD())
+            .position_id(PositionId::from("P-SETTLED"))
+            .build();
+        let opening = filled_order_events(&filled);
+        let OrderEventAny::Filled(fill) = &opening[3] else {
+            unreachable!();
+        };
+        let close = InstrumentClose::new(
+            instrument.id(),
+            Price::from("4.00"),
+            InstrumentCloseType::ContractExpired,
+            expiry,
+            expiry,
+        );
+        let mut position = Position::new(&instrument, fill.clone());
+        let last_qty = position.quantity;
+        position.apply_instrument_close(close).unwrap();
+        let closed = PositionClosed::create_from_instrument_close(
+            &position,
+            &close,
+            last_qty,
+            UUID4::new(),
+            expiry,
+        );
+        let mut entries: Vec<_> = opening
+            .iter()
+            .enumerate()
+            .map(|(index, event)| append_order_event(index as u64 + 1, event))
+            .collect();
+        entries.push(append_position_event(
+            5,
+            &PositionEvent::PositionClosed(closed),
+        ));
+        let reader = reader_with_entries("run-option-contract-delivery-replay", &entries);
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument).unwrap();
+
+        replay_cache_snapshot_tail(&mut cache, &reader).unwrap();
+
+        let replayed = cache.position_owned(&position.id).unwrap();
+        assert!(cache.is_position_closed(&position.id));
+        assert_eq!(replayed.ts_closed, Some(expiry));
+        assert_eq!(replayed.realized_pnl, position.realized_pnl);
     }
 
     #[rstest]

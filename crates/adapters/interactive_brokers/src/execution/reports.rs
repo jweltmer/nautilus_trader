@@ -28,7 +28,8 @@ use nautilus_live::execution::reports::retain_order_status_reports;
 use super::{
     core::*,
     parse::{
-        FillEvidence, MissingCommission, link_order_contingencies, parse_order_data_to_report,
+        FillEvidence, MissingCommission, OptionExpiration, link_order_contingencies,
+        parse_order_data_to_report,
     },
 };
 
@@ -734,15 +735,46 @@ impl<'a> FillReportCollector<'a> {
         }
     }
 
+    /// Records an option exercise or lapse execution within the request's filters as delivery
+    /// evidence, and leaves its instrument's fills incomplete. One whose instrument cannot be
+    /// resolved leaves every instrument's fills incomplete and is not evidence.
+    fn add_option_exercise_or_lapse(&mut self, exec_data: &ExecutionData) {
+        if self.mark_incomplete(exec_data).is_none() {
+            return;
+        }
+
+        let Ok(instrument_id) = self
+            .context
+            .resolve_historical_execution_instrument_id(exec_data)
+        else {
+            return;
+        };
+
+        let ts_event = parse::parse_execution_time(&exec_data.execution.time).ok();
+        match (parse::option_expiration_qty(exec_data), ts_event) {
+            (Some(signed_qty), Some(ts_event)) => {
+                self.evidence.option_expirations.push(OptionExpiration {
+                    execution_id: exec_data.execution.execution_id.clone(),
+                    instrument_id,
+                    signed_qty,
+                    ts_event,
+                    lapsed: parse::is_option_lapse(exec_data),
+                });
+            }
+            // A quantity or time that cannot be read leaves the executions incomplete as evidence
+            _ => self.evidence.missing_all = true,
+        }
+    }
+
     pub(super) fn push(&mut self, item: Result<Executions, ibapi::Error>) {
         match item {
             Ok(Executions::ExecutionData(exec_data)) => {
                 let execution_id = exec_data.execution.execution_id.clone();
                 if parse::is_option_exercise_or_lapse(&exec_data) {
-                    // Not a fill, so it waits for no commission, but it changes the position
-                    // without one and leaves the instrument's fills incomplete
+                    // Not a fill, so it waits for no commission. It is delivery evidence, and it
+                    // changes the position without one, leaving the instrument's fills incomplete
                     self.pending_commissions.remove(&execution_id);
-                    self.mark_incomplete(&exec_data);
+                    self.add_option_exercise_or_lapse(&exec_data);
                     self.exercise_or_lapse_ids.insert(execution_id);
                 } else if parse::is_combo_execution(&exec_data) {
                     self.combo_executions.push(exec_data);

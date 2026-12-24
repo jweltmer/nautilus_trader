@@ -648,6 +648,43 @@ For an untracked order, a fee received during order recovery can still be includ
 forwards the fill. Once a fill goes out with zero commission, a real fee that arrives later triggers a
 warning. The emitted fill cannot be amended.
 
+### Option expiry
+
+IB keeps reporting an expired option for some hours, then closes it with an exercise or lapse
+execution, without a settlement price, and omits the contract from position snapshots. The execution
+client reports these deliveries, so reconciliation leaves an expired `OptionContract` position open
+for them rather than closing it at its average open price. The live order stream does not report an
+expired option's exercise or lapse execution as a fill at price 0. An exercise or assignment before
+expiration is still reported as a fill.
+
+- Every 30 seconds while connected, the client requests an account position snapshot if the account
+  holds an expired option. It **settles** the position once a snapshot omits a contract, or reports it
+  flat. The delivered quantity is the one the exercise or lapse executions booked since expiration
+  closed, counting a corrected execution once. IB serves executions only for the current day, so
+  without an execution within 5 minutes the quantity is the first one a snapshot since expiration
+  held, taken since the client connected. The engine closes positions only when it matches cached account exposure.
+- The payout follows from the option's IB contract details:
+  - A **physically settled** option (stock, ETF or futures underlying) closes at `0`. IB books the
+    underlying at the strike in a separate position, which carries the option's intrinsic value.
+  - A **cash-settled** option (index underlying) whose last trade is at its underlying's regular
+    session close, as IB lists it, pays its intrinsic value against the underlying's close on the
+    expiration date, from IB's daily `TRADES` bar.
+  - An option IB lapsed, whose payout neither rule gives, closes at `0`.
+- An expired option the client cannot settle **stays open**, and the client logs an error naming it and
+  its expiration. This covers:
+  - a contract with no exercise or lapse execution and no snapshot since expiration showing IB holding
+    it, such as one IB delivered on an earlier day or before the client connected;
+  - executions that closed a quantity other than the one an earlier snapshot held;
+  - an exercised or assigned option the rules above do not price: an index option that stops trading
+    before its underlying's close or settles on a later opening print (such as VIX weeklies), one
+    whose underlying's session IB no longer lists, or another underlying type;
+  - an option whose IB contract details the client cannot load, or that name no underlying;
+  - an instrument IB position reports do not cover;
+  - a delivery whose quantity does not match cached exposure.
+
+  An option waiting on IB, for an execution, its contract details or the underlying's close, is
+  checked again every 5 minutes.
+
 ## Symbology and instruments
 
 `InteractiveBrokersInstrumentProviderConfig.symbology_method` selects one of two public methods:

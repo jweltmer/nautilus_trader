@@ -93,6 +93,22 @@ impl InteractiveBrokersExecutionClient {
         Ok(exec_data.execution.account_number == ib_account)
     }
 
+    // Returns whether the execution is IB's exercise or lapse of an option contract that expired
+    // by `now`, which the option delivery settles
+    fn is_expired_option_delivery(
+        exec_data: &ExecutionData,
+        provider: &Arc<InteractiveBrokersInstrumentProvider>,
+        now: UnixNanos,
+    ) -> bool {
+        parse::is_option_exercise_or_lapse(exec_data)
+            && provider
+                .get_instrument_id_by_contract_id(exec_data.contract.contract_id)
+                .and_then(|instrument_id| provider.find(&instrument_id))
+                .is_some_and(|instrument| {
+                    matches!(instrument, InstrumentAny::OptionContract(option) if option.expiration_ns <= now)
+                })
+    }
+
     fn execution_context(
         exec_data: &ExecutionData,
         orders: &OrderTracker,
@@ -1224,6 +1240,18 @@ impl InteractiveBrokersExecutionClient {
                 }
 
                 if !Self::execution_in_account(exec_data, ib_account)? {
+                    return Ok(());
+                }
+
+                // The option delivery settles an expired option, or leaves it open with an
+                // error, so it is not also closed at price 0. An exercise or assignment
+                // before expiration still closes the option here
+                if Self::is_expired_option_delivery(exec_data, instrument_provider, ts_init) {
+                    tracing::debug!(
+                        execution_id = exec_data.execution.execution_id,
+                        option_exercise_type = ?exec_data.execution.option_exercise_type,
+                        "Ignoring IB option expiration execution",
+                    );
                     return Ok(());
                 }
 
