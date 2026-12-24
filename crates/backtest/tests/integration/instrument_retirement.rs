@@ -1116,7 +1116,15 @@ fn run_rolling_book_probe(
                 None,
             );
 
-            if !delivered_open {
+            if delivered_open {
+                assert_eq!(
+                    engine
+                        .retire_instrument(delivered.id())
+                        .unwrap_err()
+                        .to_string(),
+                    format!("Cannot retire {}: positions are open", delivered.id())
+                );
+            } else {
                 assert_retired(&mut engine, delivered.id());
             }
         }

@@ -351,6 +351,18 @@ impl PyBacktestEngine {
             .map_err(to_pyruntime_err)
     }
 
+    /// Retires an expired instrument from its venue's simulated exchange.
+    ///
+    /// The instrument must be past its expiration time with its expiration processed, and
+    /// nothing may remain open for it at the venue. The cache keeps its definition, and `reset`
+    /// rebuilds its matching engine.
+    #[pyo3(name = "retire_instrument")]
+    fn py_retire_instrument(&mut self, instrument_id: InstrumentId) -> PyResult<()> {
+        self.0
+            .retire_instrument(instrument_id)
+            .map_err(to_pyruntime_err)
+    }
+
     /// Adds an actor from a constructed Python instance.
     ///
     /// The actor ID and logging flags are sourced from the instance's config.
