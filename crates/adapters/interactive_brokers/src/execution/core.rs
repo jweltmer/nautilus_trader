@@ -99,8 +99,8 @@ pub(super) use ustr::Ustr;
 pub(super) use super::{
     account::{
         AccountSnapshot, PositionTracker, create_position_tracker, ib_account_code,
-        initialize_position_tracking, record_own_fill, stream_account_summary,
-        subscribe_account_summary, subscribe_positions,
+        initialize_position_tracking, query_account_summary, record_own_fill,
+        stream_account_summary, subscribe_positions,
     },
     parse,
     parse::{
@@ -1571,22 +1571,18 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let ib_account = self.ib_account;
         let request_timeout_secs = self.config.request_timeout;
         let send_account_state = self.account_state_sender();
+        let cancel = self.pending_tasks.cancellation_token();
 
         let future = async move {
             let timeout_dur = Duration::from_secs(request_timeout_secs);
-            let result = tokio::time::timeout(
-                timeout_dur,
-                subscribe_account_summary(&client_clone, ib_account),
-            )
-            .await;
 
-            match result {
-                Ok(Ok(snapshot)) => send_account_state(snapshot),
-                Ok(Err(e)) => {
-                    tracing::error!("Failed to query account state: {e}");
+            match query_account_summary(&client_clone, ib_account, timeout_dur, &cancel).await {
+                Ok(snapshot) => send_account_state(snapshot),
+                Err(e) if cancel.is_cancelled() => {
+                    tracing::debug!("Account query canceled: {e:#}");
                 }
-                Err(_) => {
-                    tracing::error!("Timeout waiting for account summary");
+                Err(e) => {
+                    tracing::error!("Failed to query account state: {e:#}");
                 }
             }
         };
