@@ -983,7 +983,10 @@ impl BacktestEngine {
                 continue;
             }
 
-            for instrument_id in exchange.instrument_ids() {
+            for instrument_id in exchange
+                .instrument_ids()
+                .chain(exchange.retired_instrument_ids())
+            {
                 let has_data = self.replay_metadata.has_data.contains(instrument_id);
                 let missing_book_data = !self.replay_metadata.has_book_data.contains(instrument_id)
                     && !self.has_book_processed.contains(instrument_id);
@@ -1762,10 +1765,24 @@ impl BacktestEngine {
 
         self.kernel.exec_engine.borrow_mut().stop();
 
+        // Retired engines are rebuilt from cached definitions, so first restore the starting
+        // definitions purged or changed outside replay, as `restore_starting_instruments` does
+        // after the cache reset
+        if let Some(instruments) = &self.initial_instruments
+            && self
+                .venues
+                .values()
+                .any(|exchange| exchange.borrow().retired_instrument_ids().next().is_some())
+        {
+            let mut cache = self.kernel.cache.borrow_mut();
+            result = result.and(Self::add_starting_definitions(&mut cache, instruments));
+        }
+
         // Reset exchanges before the exec engine wipes the cache so
         // exchange.reset() can see the prior run's account.
         for exchange in self.venues.values() {
             let mut exchange = exchange.borrow_mut();
+            self.retain_starting_retired_instruments(&mut exchange);
             result = result.and(exchange.reset());
             self.retain_starting_instruments(&mut exchange);
         }
@@ -1857,6 +1874,18 @@ impl BacktestEngine {
         }
     }
 
+    // Forgets a retired instrument outside the starting set before its exchange's reset would
+    // rebuild its engine, which `retain_starting_instruments` would then drop
+    fn retain_starting_retired_instruments(&self, exchange: &mut SimulatedExchange) {
+        if let Some(instruments) = &self.initial_instruments {
+            exchange.retain_retired_instruments(|id| {
+                instruments
+                    .get(id)
+                    .is_some_and(|instrument| instrument.venue_registered)
+            });
+        }
+    }
+
     fn restore_starting_instruments(&mut self) -> anyhow::Result<()> {
         let Some(instruments) = &self.initial_instruments else {
             return Ok(());
@@ -1874,6 +1903,20 @@ impl BacktestEngine {
             cache.purge_instrument(id);
         }
 
+        let result = Self::add_starting_definitions(&mut cache, instruments);
+
+        if result.is_ok() {
+            self.initial_instruments = None;
+        }
+
+        result
+    }
+
+    // Adds each starting definition the cache no longer holds as it was when the run started
+    fn add_starting_definitions(
+        cache: &mut Cache,
+        instruments: &AHashMap<InstrumentId, InitialInstrument>,
+    ) -> anyhow::Result<()> {
         let mut result = Ok(());
 
         for (id, initial) in instruments {
@@ -1888,10 +1931,6 @@ impl BacktestEngine {
             }
 
             result = result.and(cache.add_instrument(instrument.clone()));
-        }
-
-        if result.is_ok() {
-            self.initial_instruments = None;
         }
 
         result
@@ -6833,6 +6872,334 @@ mod tests {
             matching.instrument.expiration_ns(),
             original.expiration_ns()
         );
+    }
+
+    fn expiring_option(symbol: &str, expiration_ns: u64) -> InstrumentAny {
+        let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+        option.id = InstrumentId::from(symbol);
+        option.activation_ns = UnixNanos::default();
+        option.expiration_ns = UnixNanos::from(expiration_ns);
+        InstrumentAny::OptionContract(option)
+    }
+
+    // An engine with an early and a late option and a perpetual, quoted after a last option's
+    // expiry timer has retired the late one, and returns the venue's exchange.
+    fn retiring_option_engine(
+        retire: bool,
+        prepare: impl FnOnce(&mut BacktestEngine, &[InstrumentAny; 4]),
+    ) -> (
+        BacktestEngine,
+        Rc<RefCell<SimulatedExchange>>,
+        [InstrumentAny; 4],
+        Option<String>,
+    ) {
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(Venue::from("BINANCE"))
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1_000_000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .retire_expired_instruments(retire)
+            .build()
+            .unwrap();
+        engine.add_venue(venue_config).unwrap();
+
+        // An instrument retires on the first expiry timer after its expiration time
+        let perpetual = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let early = expiring_option("EARLY.BINANCE", 10);
+        let late = expiring_option("LATE.BINANCE", 20);
+        let last = expiring_option("LAST.BINANCE", 30);
+        for instrument in [&early, &perpetual, &late, &last] {
+            engine.add_instrument(instrument).unwrap();
+        }
+        let quote = |ts: u64| {
+            Data::Quote(QuoteTick::new(
+                perpetual.id(),
+                Price::from("1000.00"),
+                Price::from("1001.00"),
+                Quantity::from("1.000"),
+                Quantity::from("1.000"),
+                ts.into(),
+                ts.into(),
+            ))
+        };
+        engine
+            .add_data(vec![quote(25), quote(35)], None, true, true)
+            .unwrap();
+        let instruments = [early, perpetual, late, last];
+        prepare(&mut engine, &instruments);
+
+        let error = engine
+            .run(None, None, None, false)
+            .err()
+            .map(|e| format!("{e:#}"));
+        let exchange = Rc::clone(&engine.venues[&instruments[1].id().venue]);
+        (engine, exchange, instruments, error)
+    }
+
+    fn engine_ids(exchange: &Rc<RefCell<SimulatedExchange>>) -> Vec<InstrumentId> {
+        exchange
+            .borrow()
+            .get_matching_engines()
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    // Sends a submit for the instrument straight to the exchange, and returns its status
+    fn submit_to_exchange(
+        engine: &BacktestEngine,
+        exchange: &Rc<RefCell<SimulatedExchange>>,
+        instrument_id: InstrumentId,
+    ) -> OrderStatus {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(engine.trader_id())
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from(format!("O-{instrument_id}").as_str()))
+            .side(OrderSide::Buy)
+            .price(Price::from("1.00"))
+            .quantity(Quantity::from("1"))
+            .submit(true)
+            .build();
+        let cache = engine.kernel.cache();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::SubmitOrder(create_submit_order_command(
+                &order,
+            )));
+        exchange.borrow_mut().process(40.into());
+        cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status()
+    }
+
+    #[rstest]
+    fn test_expiration_timers_retire_expired_instruments(#[values(false, true)] retire: bool) {
+        let (mut engine, exchange, [early, perpetual, late, last], error) =
+            retiring_option_engine(retire, |_, _| {});
+        assert_eq!(error, None);
+
+        if retire {
+            assert_eq!(engine_ids(&exchange), vec![perpetual.id(), last.id()]);
+            assert_eq!(exchange.borrow().retired_instrument_ids().count(), 2);
+        } else {
+            assert_eq!(exchange.borrow().retired_instrument_ids().count(), 0);
+
+            // Callers which own the lifecycle can retire explicitly without the option
+            exchange.borrow_mut().retire_instrument(early.id()).unwrap();
+            assert_eq!(
+                engine_ids(&exchange),
+                vec![perpetual.id(), late.id(), last.id()]
+            );
+        }
+
+        // Retiring a retired instrument is a no-op, and one before its expiration fails
+        exchange.borrow_mut().retire_instrument(early.id()).unwrap();
+        assert_eq!(
+            exchange
+                .borrow_mut()
+                .retire_instrument(perpetual.id())
+                .unwrap_err()
+                .to_string(),
+            "Cannot retire ETHUSDT-PERP.BINANCE: expiration has not been processed"
+        );
+
+        // Commands for a retired instrument never rebuild its engine, and a submit is
+        // rejected as by its expired engine.
+        let retired_ids = engine_ids(&exchange);
+        assert_eq!(
+            submit_to_exchange(&engine, &exchange, early.id()),
+            OrderStatus::Rejected
+        );
+        assert_eq!(
+            submit_to_exchange(&engine, &exchange, late.id()),
+            OrderStatus::Rejected
+        );
+        assert_eq!(engine_ids(&exchange), retired_ids);
+
+        // Reset rebuilds every retired engine in its original order
+        engine.reset().unwrap();
+        assert_eq!(exchange.borrow().retired_instrument_ids().count(), 0);
+        assert_eq!(
+            engine_ids(&exchange),
+            vec![early.id(), perpetual.id(), late.id(), last.id()]
+        );
+
+        // The cache keeps the definitions either way
+        let cache = engine.kernel.cache();
+        assert!(cache.borrow().instrument(&early.id()).is_some());
+        assert!(cache.borrow().instrument(&late.id()).is_some());
+    }
+
+    fn retired_leg_spread(legs: &[(InstrumentId, i64)]) -> InstrumentAny {
+        let mut spread = nautilus_model::instruments::stubs::option_spread();
+        spread.id = nautilus_model::identifiers::new_generic_spread_id(legs).unwrap();
+        InstrumentAny::OptionSpread(spread)
+    }
+
+    #[rstest]
+    fn test_retired_instrument_definitions_fail_closed() {
+        let (mut engine, exchange, [early, _, late, _], error) =
+            retiring_option_engine(true, |_, _| {});
+        assert_eq!(error, None);
+
+        // A spread on a retired leg cannot be added, as it would trade an expired contract
+        let spread = retired_leg_spread(&[(early.id(), 1), (late.id(), -1)]);
+        assert_eq!(
+            engine.add_instrument(&spread).unwrap_err().to_string(),
+            format!(
+                "Cannot add spread {}: its leg EARLY.BINANCE is retired",
+                spread.id()
+            )
+        );
+
+        // A command for a retired instrument whose cached definition changed at the same
+        // expiration fails closed instead of answering with the changed definition.
+        let InstrumentAny::OptionContract(mut changed) = late.clone() else {
+            unreachable!()
+        };
+        changed.margin_init += rust_decimal::Decimal::ONE;
+        engine
+            .kernel
+            .cache()
+            .borrow_mut()
+            .add_instrument(InstrumentAny::OptionContract(changed))
+            .unwrap();
+        assert_eq!(
+            submit_to_exchange(&engine, &exchange, late.id()),
+            OrderStatus::Submitted
+        );
+        assert_eq!(
+            exchange
+                .borrow()
+                .check_callback_error()
+                .unwrap_err()
+                .to_string(),
+            "Simulation callback failure requires exchange reset: Retired instrument LATE.BINANCE has a different definition in the cache"
+        );
+        engine.dispose();
+    }
+
+    // Reset restores a starting definition changed outside replay before it rebuilds the retired
+    // engines from the cache, as it restores one after the cache reset without retirement
+    #[rstest]
+    fn test_reset_restores_retired_starting_definition_changed_outside_replay() {
+        let (mut engine, exchange, [early, _, late, _], error) =
+            retiring_option_engine(true, |_, _| {});
+        assert_eq!(error, None);
+        let InstrumentAny::OptionContract(mut changed) = late.clone() else {
+            unreachable!()
+        };
+        changed.margin_init += rust_decimal::Decimal::ONE;
+        engine
+            .kernel
+            .cache()
+            .borrow_mut()
+            .add_instrument(InstrumentAny::OptionContract(changed))
+            .unwrap();
+
+        engine.reset().unwrap();
+
+        assert_eq!(exchange.borrow().retired_instrument_ids().count(), 0);
+        let cache = engine.kernel.cache();
+
+        for instrument in [&early, &late] {
+            assert!(
+                exchange
+                    .borrow()
+                    .get_matching_engine(&instrument.id())
+                    .is_some()
+            );
+            assert!(
+                cache
+                    .borrow()
+                    .instrument(&instrument.id())
+                    .is_some_and(|cached| cached.same_definition(instrument))
+            );
+        }
+        drop(cache);
+        engine.dispose();
+    }
+
+    // Reset forgets a catalog definition a node registered for the run, so it forgets one retired
+    // and then purged from the cache instead of failing to rebuild its engine.
+    #[cfg(feature = "streaming")]
+    #[rstest]
+    fn test_reset_forgets_retired_catalog_definitions() {
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(Venue::from("BINANCE"))
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1_000_000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .retire_expired_instruments(true)
+            .build()
+            .unwrap();
+        engine.add_venue(venue_config).unwrap();
+
+        let perpetual = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        engine.add_instrument(&perpetual).unwrap();
+        let early = expiring_option("EARLY.BINANCE", 10);
+        let late = expiring_option("LATE.BINANCE", 20);
+        let last = expiring_option("LAST.BINANCE", 30);
+        engine
+            .add_starting_instruments([&early, &late, &last].into_iter())
+            .unwrap();
+        let quote = |ts: u64| {
+            Data::Quote(QuoteTick::new(
+                perpetual.id(),
+                Price::from("1000.00"),
+                Price::from("1001.00"),
+                Quantity::from("1.000"),
+                Quantity::from("1.000"),
+                ts.into(),
+                ts.into(),
+            ))
+        };
+        engine
+            .add_data(vec![quote(25), quote(35)], None, true, true)
+            .unwrap();
+        engine.run(None, None, None, false).unwrap();
+
+        let exchange = Rc::clone(&engine.venues[&perpetual.id().venue]);
+        let mut retired: Vec<_> = exchange
+            .borrow()
+            .retired_instrument_ids()
+            .copied()
+            .collect();
+        retired.sort();
+        assert_eq!(retired, vec![early.id(), late.id()]);
+        engine
+            .kernel
+            .cache
+            .borrow_mut()
+            .purge_instrument(early.id());
+
+        engine.reset().unwrap();
+
+        let exchange = exchange.borrow();
+        assert_eq!(exchange.retired_instrument_ids().count(), 0);
+        let cache = engine.kernel.cache.borrow();
+
+        for instrument in [&early, &late, &last] {
+            assert!(exchange.get_matching_engine(&instrument.id()).is_none());
+            assert!(cache.instrument(&instrument.id()).is_none());
+        }
+        assert!(exchange.get_matching_engine(&perpetual.id()).is_some());
+        assert!(cache.instrument(&perpetual.id()).is_some());
+        drop(cache);
+        drop(exchange);
+        engine.dispose();
     }
 
     fn replay_binary_option(expiration_ns: u64, price_increment: &str) -> BinaryOption {
