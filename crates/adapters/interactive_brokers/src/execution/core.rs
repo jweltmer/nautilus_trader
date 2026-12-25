@@ -1387,6 +1387,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         .await;
 
         if let Err(e) = session_result {
+            tracing::error!("Interactive Brokers execution client failed to connect: {e:#}");
+
             if let Err(teardown_error) = self.teardown_partial_connect().await {
                 return Err(e.context(format!(
                     "IB execution startup teardown failed: {teardown_error}"
