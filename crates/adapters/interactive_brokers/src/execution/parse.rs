@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use ibapi::orders::{Execution, Liquidity, OrderData, OrderStatus};
+use ibapi::orders::{Execution, Liquidity, OptionExerciseType, OrderData, OrderStatus};
 use jiff::{
     Timestamp,
     civil::DateTime,
@@ -397,6 +397,26 @@ pub(crate) fn is_combo_execution(exec_data: &ibapi::orders::ExecutionData) -> bo
     matches!(
         exec_data.contract.security_type,
         ibapi::contracts::SecurityType::Spread
+    )
+}
+
+/// Returns whether IB booked an option execution for an exercise, assignment, lapse or
+/// expiration, rather than to fill an order.
+///
+/// IB books it against no order, so it is not a fill and owes no commission. Any other exercise
+/// type, including netting and an unknown value, is treated as a fill.
+pub(crate) fn is_option_exercise_or_lapse(exec_data: &ibapi::orders::ExecutionData) -> bool {
+    matches!(
+        exec_data.contract.security_type,
+        ibapi::contracts::SecurityType::Option | ibapi::contracts::SecurityType::FuturesOption
+    ) && matches!(
+        exec_data.execution.option_exercise_type,
+        OptionExerciseType::Exercise
+            | OptionExerciseType::Lapse
+            | OptionExerciseType::Assigned
+            | OptionExerciseType::AutoexerciseClearing
+            | OptionExerciseType::Expired
+            | OptionExerciseType::AutoexerciseTrading
     )
 }
 
@@ -991,7 +1011,7 @@ fn datetime_to_unix_nanos(dt: Timestamp, time_str: &str) -> anyhow::Result<UnixN
 #[cfg(test)]
 mod tests {
     use ibapi::{
-        contracts::Contract,
+        contracts::{Contract, SecurityType},
         orders::{Action, ExecutionSide, Liquidity, Order, OrderStatusKind},
     };
     #[cfg(feature = "execution")]
@@ -1735,6 +1755,48 @@ mod tests {
         };
 
         assert_eq!(is_combo_execution(&exec_data), expected);
+    }
+
+    #[rstest]
+    #[case::exercise(SecurityType::Option, OptionExerciseType::Exercise, true)]
+    #[case::lapse(SecurityType::Option, OptionExerciseType::Lapse, true)]
+    #[case::assigned(SecurityType::Option, OptionExerciseType::Assigned, true)]
+    #[case::autoexercise_clearing(
+        SecurityType::Option,
+        OptionExerciseType::AutoexerciseClearing,
+        true
+    )]
+    #[case::expired(SecurityType::Option, OptionExerciseType::Expired, true)]
+    #[case::autoexercise_trading(
+        SecurityType::Option,
+        OptionExerciseType::AutoexerciseTrading,
+        true
+    )]
+    #[case::futures_option(SecurityType::FuturesOption, OptionExerciseType::Expired, true)]
+    #[case::none(SecurityType::Option, OptionExerciseType::None, false)]
+    #[case::do_nothing(SecurityType::Option, OptionExerciseType::DoNothing, false)]
+    #[case::netting(SecurityType::Option, OptionExerciseType::Netting, false)]
+    #[case::unknown(SecurityType::Option, OptionExerciseType::Unknown(0), false)]
+    #[case::stock(SecurityType::Stock, OptionExerciseType::Expired, false)]
+    #[case::future(SecurityType::Future, OptionExerciseType::Expired, false)]
+    fn test_is_option_exercise_or_lapse(
+        #[case] security_type: SecurityType,
+        #[case] option_exercise_type: OptionExerciseType,
+        #[case] expected: bool,
+    ) {
+        let exec_data = ibapi::orders::ExecutionData {
+            contract: ibapi::contracts::Contract {
+                security_type,
+                ..Default::default()
+            },
+            execution: Execution {
+                option_exercise_type,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(is_option_exercise_or_lapse(&exec_data), expected);
     }
 
     #[rstest]
@@ -2603,6 +2665,7 @@ mod tests {
             last_liquidity: Liquidity::None,
             pending_price_revision: false,
             submitter: String::new(),
+            option_exercise_type: OptionExerciseType::None,
         };
 
         let contract = Contract::default();
@@ -2665,6 +2728,7 @@ mod tests {
                 last_liquidity: Liquidity::None,
                 pending_price_revision: false,
                 submitter: String::new(),
+                option_exercise_type: OptionExerciseType::None,
             };
 
             let report = parse_execution_to_fill_report(
@@ -2711,6 +2775,7 @@ mod tests {
             last_liquidity: Liquidity::None,
             pending_price_revision: false,
             submitter: String::new(),
+            option_exercise_type: OptionExerciseType::None,
         };
 
         let contract = Contract::default();
@@ -3078,6 +3143,7 @@ mod tests {
             last_liquidity: Liquidity::None,
             pending_price_revision: false,
             submitter: String::new(),
+            option_exercise_type: OptionExerciseType::None,
         };
 
         let fill = parse_execution_to_fill_report(
