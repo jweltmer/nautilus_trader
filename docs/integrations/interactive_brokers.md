@@ -567,6 +567,10 @@ reports and the other orders to restore the position or leave it unresolved. A b
 reports the history as incomplete. This recovery requires position reconciliation for the affected
 instruments. When position reports are filtered out, startup cannot restore or verify their exposure.
 
+IB closes an option at exercise, assignment, lapse or expiration with an execution against no order,
+flagged by its exercise type. Such an execution is not a fill and waits for no commission report.
+Its instrument's fills no longer explain the position, so they are treated as incomplete.
+
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
 alone by creating its internal reconciliation fill. This preserves the report boundary: the adapter

@@ -713,6 +713,7 @@ pub(super) struct FillReportCollector<'a> {
     pending_exec_data: AHashMap<String, ExecutionData>,
     pending_commissions: AHashMap<String, (f64, String)>,
     combo_executions: Vec<ExecutionData>,
+    exercise_or_lapse_ids: AHashSet<String>,
 }
 
 impl<'a> FillReportCollector<'a> {
@@ -729,6 +730,7 @@ impl<'a> FillReportCollector<'a> {
             pending_exec_data: AHashMap::new(),
             pending_commissions: AHashMap::new(),
             combo_executions: Vec::new(),
+            exercise_or_lapse_ids: AHashSet::new(),
         }
     }
 
@@ -736,7 +738,13 @@ impl<'a> FillReportCollector<'a> {
         match item {
             Ok(Executions::ExecutionData(exec_data)) => {
                 let execution_id = exec_data.execution.execution_id.clone();
-                if parse::is_combo_execution(&exec_data) {
+                if parse::is_option_exercise_or_lapse(&exec_data) {
+                    // Not a fill, so it waits for no commission, but it changes the position
+                    // without one and leaves the instrument's fills incomplete
+                    self.pending_commissions.remove(&execution_id);
+                    self.mark_incomplete(&exec_data);
+                    self.exercise_or_lapse_ids.insert(execution_id);
+                } else if parse::is_combo_execution(&exec_data) {
                     self.combo_executions.push(exec_data);
                 } else if let Some((commission, commission_currency)) =
                     self.pending_commissions.remove(&execution_id)
@@ -747,7 +755,10 @@ impl<'a> FillReportCollector<'a> {
                 }
             }
             Ok(Executions::CommissionReport(commission))
-                if parse::is_pending_commission(commission.commission) => {}
+                if parse::is_pending_commission(commission.commission)
+                    || self
+                        .exercise_or_lapse_ids
+                        .contains(&commission.execution_id) => {}
             Ok(Executions::CommissionReport(commission)) => {
                 if let Some(exec_data) = self.pending_exec_data.remove(&commission.execution_id) {
                     self.add_fill(&exec_data, commission.commission, &commission.currency);
@@ -765,6 +776,31 @@ impl<'a> FillReportCollector<'a> {
         }
     }
 
+    /// Marks the fills of an in-scope execution's instrument incomplete, or of every instrument
+    /// when its instrument is unknown, and returns its venue order ID. Returns `None` for an
+    /// execution outside the request's filters.
+    fn mark_incomplete(&mut self, exec_data: &ExecutionData) -> Option<VenueOrderId> {
+        let instrument_id = self
+            .context
+            .resolve_historical_execution_instrument_id(exec_data)
+            .ok();
+        let venue_order_id =
+            ib_venue_order_id(exec_data.execution.order_id, exec_data.execution.perm_id);
+
+        if !self.is_in_scope(exec_data, instrument_id, venue_order_id) {
+            return None;
+        }
+
+        match instrument_id {
+            Some(instrument_id) => {
+                self.evidence.missing_instruments.insert(instrument_id);
+            }
+            None => self.evidence.missing_all = true,
+        }
+
+        Some(venue_order_id)
+    }
+
     /// Returns the fill evidence and the combo-level executions, whose spread fills need the
     /// combo order contracts.
     ///
@@ -776,25 +812,11 @@ impl<'a> FillReportCollector<'a> {
         // and a mass status leaves the order out. One outside the request's filters is ignored,
         // as its fill would be.
         for (execution_id, exec_data) in std::mem::take(&mut self.pending_exec_data) {
-            let instrument_id = self
-                .context
-                .resolve_historical_execution_instrument_id(&exec_data)
-                .ok();
-            let venue_order_id =
-                ib_venue_order_id(exec_data.execution.order_id, exec_data.execution.perm_id);
-
-            if !self.is_in_scope(&exec_data, instrument_id, venue_order_id) {
+            let Some(venue_order_id) = self.mark_incomplete(&exec_data) else {
                 continue;
-            }
+            };
 
             tracing::warn!("IB did not provide a commission report for execution {execution_id}");
-
-            match instrument_id {
-                Some(instrument_id) => {
-                    self.evidence.missing_instruments.insert(instrument_id);
-                }
-                None => self.evidence.missing_all = true,
-            }
 
             self.evidence.missing_commissions.push(MissingCommission {
                 execution_id,

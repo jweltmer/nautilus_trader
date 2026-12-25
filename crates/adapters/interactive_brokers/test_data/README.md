@@ -1,6 +1,6 @@
 # Interactive Brokers Test Fixtures
 
-`order_report_responses.json` contains synthetic frames constructed from the pinned `ibapi 5.0.0`
+`order_report_responses.json` contains synthetic frames constructed from `ibapi 5.0.0`
 [protobuf definitions](https://docs.rs/crate/ibapi/5.0.0/source/src/proto/protobuf.rs) and
 [message IDs](https://docs.rs/crate/ibapi/5.0.0/source/src/messages.rs). These frames are not captured
 TWS or Gateway responses. The dependency keeps its protobuf types and stub client private, so the

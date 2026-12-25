@@ -4550,9 +4550,9 @@ dependencies = [
 
 [[package]]
 name = "ibapi"
-version = "5.0.0"
+version = "5.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea07cb0b82d0cfa1388cdcbcd15803a29a7b41d7cf572b46a94eae6404acca33"
+checksum = "e5684c661817e1a4a018101dda49c006bdf43b8c53cf611cc9ca9aa6f34f2183"
 dependencies = [
  "async-trait",
  "byteorder",

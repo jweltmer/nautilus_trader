@@ -18,8 +18,8 @@ use ibapi::{
     },
     orders::{
         CommissionReport, Execution, ExecutionData, ExecutionSide, Executions, Liquidity,
-        Order as IBOrder, OrderData as IBOrderData, OrderState, OrderStatus as IBOrderStatus,
-        OrderStatusKind, OrderUpdate,
+        OptionExerciseType, Order as IBOrder, OrderData as IBOrderData, OrderState,
+        OrderStatus as IBOrderStatus, OrderStatusKind, OrderUpdate,
     },
 };
 use nautilus_common::{
@@ -1295,7 +1295,7 @@ fn order_notice_request_error_rejects_pre_acceptance_order(#[case] code: i32) {
         StrategyId::from("STRATEGY-REQ-ERR"),
     );
 
-    // ibapi 5.0 classifies these codes as `RequestError`, not `OrderRejection`.
+    // ibapi classifies these codes as `RequestError`, not `OrderRejection`.
     let notice = Notice {
         request_id: Some(order_id),
         code,
@@ -4008,6 +4008,7 @@ fn create_test_execution_data(
         last_liquidity: Liquidity::None,
         pending_price_revision: false,
         submitter: String::new(),
+        option_exercise_type: OptionExerciseType::None,
     };
 
     ExecutionData {
@@ -4052,6 +4053,7 @@ fn create_test_stock_execution_data(
         last_liquidity: Liquidity::None,
         pending_price_revision: false,
         submitter: String::new(),
+        option_exercise_type: OptionExerciseType::None,
     };
 
     ExecutionData {
@@ -4113,6 +4115,7 @@ fn create_test_bag_execution_data(order_id: i32, execution_id: &str) -> Executio
         last_liquidity: Liquidity::None,
         pending_price_revision: false,
         submitter: String::new(),
+        option_exercise_type: OptionExerciseType::None,
     };
 
     ExecutionData {
@@ -7040,6 +7043,7 @@ fn create_test_mes_execution_data(index: usize) -> ExecutionData {
         last_liquidity: Liquidity::AddedLiquidity,
         pending_price_revision: false,
         submitter: String::new(),
+        option_exercise_type: OptionExerciseType::None,
     };
 
     ExecutionData {
@@ -7396,6 +7400,83 @@ fn test_fill_report_collector_records_missing_commission_only_in_scope(
     assert_eq!(!evidence.missing_instruments.is_empty(), recorded);
     assert!(evidence.reports.is_empty());
     assert_eq!(evidence.into_fill_reports().is_err(), recorded);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Commission {
+    None,
+    After,
+    First,
+}
+
+// IB books an option's exercise, assignment, lapse or expiration as an execution against no
+// order, with no price and no commission owed. It is not a fill: startup does not refuse while
+// waiting for its commission, and its instrument's fills no longer explain the position
+#[rstest]
+#[case::expired(OptionExerciseType::Expired, Commission::None, 0, false)]
+#[case::assigned(OptionExerciseType::Assigned, Commission::None, 0, false)]
+#[case::commission_after(OptionExerciseType::Expired, Commission::After, 0, false)]
+#[case::commission_first(OptionExerciseType::Expired, Commission::First, 0, false)]
+#[case::fill_without_commission(OptionExerciseType::None, Commission::None, 0, true)]
+#[case::fill_with_commission(OptionExerciseType::None, Commission::After, 1, false)]
+fn test_startup_skips_option_exercise_or_lapse_execution(
+    #[case] exercise_type: OptionExerciseType,
+    #[case] commission: Commission,
+    #[case] expected_reports: usize,
+    #[case] refused: bool,
+) {
+    let (client, _, _) = create_test_execution_client();
+    let option = nautilus_model::instruments::stubs::option_contract_appl();
+    let instrument_id = option.id;
+    client
+        .instrument_provider
+        .insert_test_instrument(InstrumentAny::from(option), 12345, 1);
+    let mut exec_data = create_test_execution_data(0, "0002b331.6b2cb5e6.01.01", 3.0, 0.0, "SLD");
+    exec_data.execution.perm_id = 1_559_446_008;
+    exec_data.execution.option_exercise_type = exercise_type;
+    let report = Executions::CommissionReport(create_test_commission_report(
+        "0002b331.6b2cb5e6.01.01",
+        0.0,
+    ));
+    let items = match commission {
+        Commission::None => vec![Executions::ExecutionData(exec_data)],
+        Commission::After => vec![Executions::ExecutionData(exec_data), report],
+        Commission::First => vec![report, Executions::ExecutionData(exec_data)],
+    };
+
+    let context = report_context(&client);
+    let cmd = create_test_fills_cmd();
+    let mut collector = FillReportCollector::new(&context, &cmd, UnixNanos::default());
+    for item in items {
+        collector.push(Ok(item));
+    }
+    let (evidence, _) = collector.finish();
+
+    assert_eq!(evidence.reports.len(), expected_reports);
+    assert!(!evidence.missing_all);
+    assert_eq!(
+        evidence.missing_instruments.contains(&instrument_id),
+        expected_reports == 0
+    );
+    assert_eq!(evidence.missing_commissions.len(), usize::from(refused));
+
+    let orders = OrderEvidence {
+        reports: Vec::new(),
+        open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window: false,
+    };
+    let result = client.assemble_mass_status(UnixNanos::new(2), None, orders, evidence, Vec::new());
+
+    match result {
+        Ok(_) => assert!(!refused),
+        Err(e) => {
+            assert!(refused);
+            assert_eq!(
+                e.to_string(),
+                "Cannot confirm IB order PERM-1559446008 with a missing commission report is terminal"
+            );
+        }
+    }
 }
 
 // Applies a mass status the way startup reconciliation does, through the execution manager and a
@@ -8794,7 +8875,7 @@ async fn test_run_order_update_stream_stops_on_shutdown_error() {
     let orders = OrderTracker::new(NATIVE_CLIENT_ID);
     let (exec_sender, _exec_receiver) = tokio::sync::mpsc::unbounded_channel();
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // ibapi 5.0 ends every subscription with `Error::Shutdown` on a bus shutdown
+    // ibapi ends every subscription with `Error::Shutdown` on a bus shutdown
     let (sender, stream) = order_update_channel();
     sender.send(Err(ibapi::Error::Shutdown)).unwrap();
     drop(sender);

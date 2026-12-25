@@ -631,7 +631,7 @@ impl InteractiveBrokersExecutionClient {
                 tracing::warn!("Received IB order notice: {notice}");
                 return Ok(());
             }
-            // ibapi 5.0 classifies some codes (354 and 366 among them) as `RequestError` rather
+            // ibapi classifies some codes (354 and 366 among them) as `RequestError` rather
             // than `OrderRejection`. For an order id this client tracks they are handled like any
             // other error, so an order IB never accepted is not left waiting.
             NoticeCategory::OrderRejection
