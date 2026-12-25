@@ -8326,6 +8326,7 @@ fn create_test_ozn_execution_data(side: OrderSide, quantity: f64) -> ExecutionDa
         last_liquidity: Liquidity::AddedLiquidity,
         pending_price_revision: false,
         submitter: String::new(),
+        option_exercise_type: OptionExerciseType::None,
     };
 
     ExecutionData {
